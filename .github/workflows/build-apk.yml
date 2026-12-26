@@ -1,0 +1,268 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        env:
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+        run: npm run build
+
+      - name: Install Capacitor Android tooling
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/assets@3
+
+      - name: Initialize or sync Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Enable native Google Sign-In (when configured)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "${GOOGLE_SERVICES_JSON}" ]; then
+            echo "GOOGLE_SERVICES_JSON secret not set — building APK without native Google Sign-In (Guest / Email sign-in still work)."
+            exit 0
+          fi
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const raw = process.env.GOOGLE_SERVICES_JSON || '';
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            console.error('ERROR: GOOGLE_SERVICES_JSON secret is not valid JSON.');
+            process.exit(1);
+          }
+          const clients = Array.isArray(parsed.client) ? parsed.client : [];
+          const hasPackage = clients.some(
+            (c) => c?.client_info?.android_client_info?.package_name === 'com.tankrush.game',
+          );
+          if (!hasPackage) {
+            console.error('ERROR: GOOGLE_SERVICES_JSON does not contain Android package com.tankrush.game.');
+            process.exit(1);
+          }
+          fs.writeFileSync('android/app/google-services.json', JSON.stringify(parsed, null, 2), 'utf8');
+          const cfgPath = 'capacitor.config.json';
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          cfg.plugins = {
+            ...(cfg.plugins || {}),
+            FirebaseAuthentication: {
+              skipNativeAuth: true,
+              providers: ['google.com'],
+            },
+          };
+          fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+          EOF
+          npm install --no-save --legacy-peer-deps @capacitor-firebase/authentication@7
+          npx cap sync android
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const varsPath = 'android/variables.gradle';
+          if (fs.existsSync(varsPath)) {
+            let vars = fs.readFileSync(varsPath, 'utf8');
+            if (!vars.includes('rgcfaIncludeGoogle')) {
+              vars = vars.replace(/ext\s*\{/, 'ext {\n    rgcfaIncludeGoogle = true');
+              fs.writeFileSync(varsPath, vars, 'utf8');
+            }
+          }
+          const rootGradlePath = 'android/build.gradle';
+          if (fs.existsSync(rootGradlePath)) {
+            let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+            if (!rootGradle.includes('com.google.gms:google-services')) {
+              rootGradle = rootGradle.replace(
+                /dependencies\s*\{/,
+                "dependencies {\n        classpath 'com.google.gms:google-services:4.4.2'",
+              );
+              fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
+            }
+          }
+          const appGradlePath = 'android/app/build.gradle';
+          if (fs.existsSync(appGradlePath)) {
+            let appGradle = fs.readFileSync(appGradlePath, 'utf8');
+            if (!appGradle.includes('com.google.gms.google-services')) {
+              appGradle += "\napply plugin: 'com.google.gms.google-services'\n";
+              fs.writeFileSync(appGradlePath, appGradle, 'utf8');
+            }
+          }
+          EOF
+          echo "Native Google Sign-In enabled for com.tankrush.game."
+
+      - name: Generate Android launcher icons and splash screens
+        run: npx capacitor-assets generate --android --iconBackgroundColor '#28AA96' --iconBackgroundColorDark '#28AA96' --splashBackgroundColor '#28AA96' --splashBackgroundColorDark '#28AA96'
+
+      - name: Ensure audio permissions for voice chat
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const p = 'android/app/src/main/AndroidManifest.xml';
+          let xml = fs.readFileSync(p, 'utf8');
+          const perms = [
+            'android.permission.INTERNET',
+            'android.permission.RECORD_AUDIO',
+            'android.permission.MODIFY_AUDIO_SETTINGS',
+          ];
+          for (const perm of perms) {
+            if (!xml.includes(perm)) {
+              xml = xml.replace(
+                '<application',
+                `    <uses-permission android:name="${perm}" />\n    <application`,
+              );
+            }
+          }
+          if (!xml.includes('android:screenOrientation=')) {
+            xml = xml.replace(
+              /(<activity\b[^>]*android:name="[^"]*MainActivity")/,
+              '$1\n            android:screenOrientation="sensorLandscape"',
+            );
+          }
+          fs.writeFileSync(p, xml, 'utf8');
+
+          const mainActPaths = [
+            'android/app/src/main/java/com/tankrush/game/MainActivity.java',
+            'android/app/src/main/java/com/tankrush/game/MainActivity.kt',
+          ];
+          for (const mp of mainActPaths) {
+            if (!fs.existsSync(mp)) continue;
+            let src = fs.readFileSync(mp, 'utf8');
+            if (src.includes('TANK_RUSH_VOICE_AUDIO_SETUP')) continue;
+            if (mp.endsWith('.java')) {
+              const imports = [
+                'import android.media.AudioDeviceInfo;',
+                'import android.media.AudioManager;',
+                'import android.os.Build;',
+                'import android.os.Bundle;',
+                'import android.webkit.WebSettings;',
+              ];
+              for (const imp of imports) {
+                if (!src.includes(imp)) {
+                  src = src.replace(/package\s+[^;]+;/, (m) => `${m}\n${imp}`);
+                }
+              }
+              const method = `
+    // TANK_RUSH_VOICE_AUDIO_SETUP
+    private void configureVoiceAudio() {
+        try {
+            setVolumeControlStream(AudioManager.STREAM_MUSIC);
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                WebSettings ws = this.bridge.getWebView().getSettings();
+                ws.setMediaPlaybackRequiresUserGesture(false);
+            }
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am != null) {
+                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
+                        if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                            am.setCommunicationDevice(dev);
+                            break;
+                        }
+                    }
+                } else {
+                    am.setSpeakerphoneOn(true);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        configureVoiceAudio();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        configureVoiceAudio();
+    }
+
+    @Override
+    public void onPause() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice();
+                } else {
+                    am.setSpeakerphoneOn(false);
+                }
+                am.setMode(AudioManager.MODE_NORMAL);
+            }
+        } catch (Exception ignored) {}
+        super.onPause();
+    }
+`;
+              if (/(public|protected)\s+void\s+onCreate\s*\(/.test(src)) {
+                src = src.replace(
+                  /super\.onCreate\([^)]*\);/,
+                  (m) => `${m}\n        configureVoiceAudio();`,
+                );
+                src = src.replace(
+                  /}\s*$/,
+                  method.replace(/\n\s*@Override\s*public void onCreate[\s\S]*?}\n/, '\n') + '\n}\n',
+                );
+              } else {
+                src = src.replace(/}\s*$/, `${method}\n}\n`);
+              }
+              fs.writeFileSync(mp, src, 'utf8');
+            }
+          }
+          EOF
+
+      - name: Configure signing keystore and print SHA fingerprints
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p "$HOME/.android"
+          KS="$HOME/.android/debug.keystore"
+          PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
+          ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ]; then
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 -d > "$KS"
+            echo "Loaded fixed keystore from ANDROID_KEYSTORE_BASE64 secret."
+          elif [ ! -f "$KS" ]; then
+            keytool -genkeypair -v -keystore "$KS" -storepass "$PASS" -alias "$ALIAS" -keypass "$PASS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1 || true
+            echo "Generated temporary debug keystore (set ANDROID_KEYSTORE_BASE64 secret to keep SHA-1 constant for Google Sign-In)."
+          fi
+          keytool -list -v -keystore "$KS" -storepass "$PASS" -alias "$ALIAS" | grep -E "SHA1:|SHA256:" || true
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tank-rush-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk

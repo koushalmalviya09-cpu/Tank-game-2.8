@@ -1,0 +1,275 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper Functions ──────────────────────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0
+        && (!('firebase' in request.auth.token) || request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidPhotoUrl(url) {
+      return url is string && (url.size() == 0 || (url.size() <= 512 && url.matches('^https://.*')));
+    }
+
+    function isValidHexColor(hex) {
+      return hex is string && hex.size() == 7 && hex.matches('^#[0-9a-fA-F]{6}$');
+    }
+
+    function isValidLoadout(id) {
+      return id in ['sandstorm', 'viper', 'ironclad'];
+    }
+
+    function isValidPaint(id) {
+      return id in ['sand', 'olive', 'slate', 'crimson', 'cobalt', 'amber', 'arctic', 'emerald', 'rust', 'obsidian'];
+    }
+
+    function isValidMap(id) {
+      return id in ['desert', 'alpine', 'valley'];
+    }
+
+    function isValidUpgrades(u) {
+      return u is map
+        && u.keys().hasAll(['armor', 'speed', 'damage', 'reload'])
+        && u.keys().hasOnly(['armor', 'speed', 'damage', 'reload'])
+        && u.armor is int && u.armor >= 0 && u.armor <= 4
+        && u.speed is int && u.speed >= 0 && u.speed <= 4
+        && u.damage is int && u.damage >= 0 && u.damage <= 4
+        && u.reload is int && u.reload >= 0 && u.reload <= 4
+        && (u.armor + u.speed + u.damage + u.reload) <= 8;
+    }
+
+    function isValidUserSettings(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'callsign', 'invitePopupsEnabled', 'loadoutId', 'paintId', 'upgrades', 'updatedAt', 'lastActive'])
+        && data.keys().hasOnly(['uid', 'displayName', 'callsign', 'invitePopupsEnabled', 'loadoutId', 'paintId', 'upgrades', 'updatedAt', 'lastActive'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 32
+        && data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 16
+        && data.invitePopupsEnabled is bool
+        && isValidLoadout(data.loadoutId)
+        && isValidPaint(data.paintId)
+        && isValidUpgrades(data.upgrades)
+        && data.updatedAt == request.time
+        && data.lastActive == request.time;
+    }
+
+    function isValidPlayerProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'displayName', 'displayNameLower', 'photoURL', 'loadoutId', 'hullColor', 'upgrades', 'online', 'searchable', 'currentRoomCode', 'lastSeen', 'lastActive'])
+        && data.keys().hasOnly(['uid', 'displayName', 'displayNameLower', 'photoURL', 'loadoutId', 'hullColor', 'upgrades', 'online', 'searchable', 'currentRoomCode', 'lastSeen', 'lastActive'])
+        && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+        && data.displayNameLower is string && data.displayNameLower.size() >= 1 && data.displayNameLower.size() <= 24
+        && isValidPhotoUrl(data.photoURL)
+        && isValidLoadout(data.loadoutId)
+        && isValidHexColor(data.hullColor)
+        && isValidUpgrades(data.upgrades)
+        && data.online is bool
+        && data.searchable is bool
+        && data.currentRoomCode is string
+        && (data.currentRoomCode.size() == 0 || (data.currentRoomCode.size() >= 4 && data.currentRoomCode.size() <= 8 && data.currentRoomCode.matches('^[A-Z0-9]+$')))
+        && data.lastSeen == request.time
+        && data.lastActive == request.time;
+    }
+
+    function isValidFriendEntry(data, uid, friendUid) {
+      return data.keys().hasAll(['ownerId', 'friendUid', 'displayName', 'photoURL', 'addedAt'])
+        && data.keys().hasOnly(['ownerId', 'friendUid', 'displayName', 'photoURL', 'addedAt'])
+        && data.ownerId is string && data.ownerId == uid && data.ownerId == request.auth.uid
+        && data.friendUid is string && data.friendUid == friendUid && data.friendUid != uid && isValidId(data.friendUid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+        && isValidPhotoUrl(data.photoURL)
+        && data.addedAt == request.time;
+    }
+
+    function isValidRecentPlayer(data, uid, peerUid) {
+      return data.keys().hasAll(['ownerId', 'peerUid', 'displayName', 'photoURL', 'hullColor', 'loadoutId', 'lastMode', 'playedAt'])
+        && data.keys().hasOnly(['ownerId', 'peerUid', 'displayName', 'photoURL', 'hullColor', 'loadoutId', 'lastMode', 'playedAt'])
+        && data.ownerId is string && data.ownerId == uid && data.ownerId == request.auth.uid
+        && data.peerUid is string && data.peerUid == peerUid && data.peerUid != uid && isValidId(data.peerUid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 24
+        && isValidPhotoUrl(data.photoURL)
+        && isValidHexColor(data.hullColor)
+        && isValidLoadout(data.loadoutId)
+        && data.lastMode in ['ffa', 'team']
+        && data.playedAt == request.time;
+    }
+
+    function isValidFriendRequest(data) {
+      return data.keys().hasAll(['fromUid', 'fromName', 'fromPhoto', 'toUid', 'toName', 'status', 'createdAt', 'expiresAt', 'updatedAt'])
+        && data.keys().hasOnly(['fromUid', 'fromName', 'fromPhoto', 'toUid', 'toName', 'status', 'createdAt', 'expiresAt', 'updatedAt'])
+        && isValidId(data.fromUid) && isValidId(data.toUid)
+        && data.fromUid != data.toUid
+        && data.fromName is string && data.fromName.size() >= 1 && data.fromName.size() <= 24
+        && isValidPhotoUrl(data.fromPhoto)
+        && data.toName is string && data.toName.size() >= 1 && data.toName.size() <= 24
+        && data.status in ['pending', 'accepted', 'rejected', 'cancelled']
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidTeamInvite(data) {
+      return data.keys().hasAll(['fromUid', 'fromName', 'fromPhoto', 'toUid', 'roomCode', 'teamSize', 'mapId', 'status', 'createdAt', 'expiresAt', 'updatedAt'])
+        && data.keys().hasOnly(['fromUid', 'fromName', 'fromPhoto', 'toUid', 'roomCode', 'teamSize', 'mapId', 'status', 'createdAt', 'expiresAt', 'updatedAt'])
+        && isValidId(data.fromUid) && isValidId(data.toUid)
+        && data.fromUid != data.toUid
+        && data.fromName is string && data.fromName.size() >= 1 && data.fromName.size() <= 24
+        && isValidPhotoUrl(data.fromPhoto)
+        && data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 8 && data.roomCode.matches('^[A-Z0-9]+$')
+        && data.teamSize is int && data.teamSize in [2, 4]
+        && isValidMap(data.mapId)
+        && data.status in ['pending', 'accepted', 'rejected', 'expired', 'cancelled']
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    // ─── /users/{uid} (Private Owner Settings) ─────────────────────────────────
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create: if isValidId(uid) && isOwner(uid) && isValidUserSettings(incoming(), uid);
+      allow update: if isValidId(uid) && isOwner(uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'callsign', 'invitePopupsEnabled', 'loadoutId', 'paintId', 'upgrades', 'updatedAt', 'lastActive'])
+        && isValidUserSettings(incoming(), uid);
+      allow delete: if isValidId(uid) && isOwner(uid);
+
+      // Owner-isolated friends subcollection
+      match /friends/{friendUid} {
+        allow get: if isValidId(uid) && isValidId(friendUid) && isOwner(uid) && exists(/databases/$(database)/documents/users/$(uid));
+        allow list: if isOwner(uid) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(friendUid) && isVerifiedUser() && isOwner(uid)
+          && isValidFriendEntry(incoming(), uid, friendUid);
+        allow update: if isValidId(uid) && isValidId(friendUid) && isVerifiedUser() && isOwner(uid)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'addedAt'])
+          && isValidFriendEntry(incoming(), uid, friendUid);
+        allow delete: if isValidId(uid) && isValidId(friendUid) && isVerifiedUser() && isOwner(uid);
+      }
+
+      // Owner-isolated recent players subcollection
+      match /recentPlayers/{peerUid} {
+        allow get: if isValidId(uid) && isValidId(peerUid) && isOwner(uid) && exists(/databases/$(database)/documents/users/$(uid));
+        allow list: if isOwner(uid) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(uid) && isValidId(peerUid) && isVerifiedUser() && isOwner(uid)
+          && isValidRecentPlayer(incoming(), uid, peerUid);
+        allow update: if isValidId(uid) && isValidId(peerUid) && isVerifiedUser() && isOwner(uid)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'hullColor', 'loadoutId', 'lastMode', 'playedAt'])
+          && isValidRecentPlayer(incoming(), uid, peerUid);
+        allow delete: if isValidId(uid) && isValidId(peerUid) && isVerifiedUser() && isOwner(uid);
+      }
+    }
+
+    // ─── /playerProfiles/{uid} (Non-PII Public Game Profile) ──────────────────
+    match /playerProfiles/{uid} {
+      allow get: if isValidId(uid) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.searchable == true;
+      allow create: if isValidId(uid) && isOwner(uid) && isValidPlayerProfile(incoming(), uid)
+        && (isVerifiedUser() || incoming().searchable == false);
+      allow update: if isValidId(uid) && isOwner(uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'displayNameLower', 'photoURL', 'loadoutId', 'hullColor', 'upgrades', 'online', 'searchable', 'currentRoomCode', 'lastSeen', 'lastActive'])
+        && isValidPlayerProfile(incoming(), uid)
+        && (isVerifiedUser() || incoming().searchable == false);
+      allow delete: if isValidId(uid) && isOwner(uid);
+    }
+
+    // ─── /friendRequests/{reqId} ───────────────────────────────────────────────
+    match /friendRequests/{reqId} {
+      allow get: if isValidId(reqId) && isSignedIn()
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+      allow list: if isSignedIn()
+        && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isValidId(reqId) && isVerifiedUser()
+        && isValidFriendRequest(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(24, 'h');
+      allow update: if isValidId(reqId) && isVerifiedUser()
+        && isValidFriendRequest(incoming())
+        && (
+          // Tier 1: Sender cancels or re-sends a non-accepted request
+          (existing().fromUid == request.auth.uid
+            && existing().status != 'accepted'
+            && incoming().fromUid == existing().fromUid
+            && incoming().toUid == existing().toUid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fromName', 'fromPhoto', 'toName', 'status', 'expiresAt', 'updatedAt'])
+            && incoming().status in ['pending', 'cancelled']
+            && (incoming().status == 'cancelled' || (incoming().expiresAt > request.time && incoming().expiresAt <= request.time + duration.value(24, 'h'))))
+          ||
+          // Tier 2: Recipient accepts or rejects a pending request
+          (existing().toUid == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().fromUid == existing().fromUid
+            && incoming().toUid == existing().toUid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().status in ['accepted', 'rejected'])
+        );
+      allow delete: if isValidId(reqId) && isVerifiedUser()
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+    }
+
+    // ─── /teamInvites/{inviteId} ───────────────────────────────────────────────
+    match /teamInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && isSignedIn()
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+      allow list: if isSignedIn()
+        && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+      allow create: if isValidId(inviteId) && isVerifiedUser()
+        && isValidTeamInvite(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().expiresAt > request.time
+        && incoming().expiresAt <= request.time + duration.value(1, 'h');
+      allow update: if isValidId(inviteId) && isVerifiedUser()
+        && isValidTeamInvite(incoming())
+        && (
+          // Tier 1: Sender cancels or refreshes an invite
+          (existing().fromUid == request.auth.uid
+            && incoming().fromUid == existing().fromUid
+            && incoming().toUid == existing().toUid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fromName', 'fromPhoto', 'roomCode', 'teamSize', 'mapId', 'status', 'expiresAt', 'updatedAt'])
+            && incoming().status in ['pending', 'cancelled', 'expired']
+            && (incoming().status != 'pending' || (incoming().expiresAt > request.time && incoming().expiresAt <= request.time + duration.value(1, 'h'))))
+          ||
+          // Tier 2: Recipient accepts, rejects, or marks expired
+          (existing().toUid == request.auth.uid
+            && existing().status == 'pending'
+            && incoming().fromUid == existing().fromUid
+            && incoming().toUid == existing().toUid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().status in ['accepted', 'rejected', 'expired'])
+        );
+      allow delete: if isValidId(inviteId) && isVerifiedUser()
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+    }
+
+    // ─── Default Deny Catch-All ────────────────────────────────────────────────
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

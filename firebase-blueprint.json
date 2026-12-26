@@ -1,0 +1,147 @@
+{
+  "entities": {
+    "TankUpgrades": {
+      "title": "TankUpgrades",
+      "description": "Free 8-point tank upgrade allocation (0..4 per stat, sum <= 8).",
+      "type": "object",
+      "properties": {
+        "armor": { "type": "integer", "description": "Armor upgrade points (0..4)." },
+        "speed": { "type": "integer", "description": "Speed upgrade points (0..4)." },
+        "damage": { "type": "integer", "description": "Damage upgrade points (0..4)." },
+        "reload": { "type": "integer", "description": "Reload speed upgrade points (0..4)." }
+      },
+      "required": ["armor", "speed", "damage", "reload"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Private owner-only user preferences, selected tank loadout, and free upgrade allocation.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "callsign": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "invitePopupsEnabled": { "type": "boolean" },
+        "loadoutId": { "type": "string", "enum": ["sandstorm", "viper", "ironclad"] },
+        "paintId": {
+          "type": "string",
+          "enum": ["sand", "olive", "slate", "crimson", "cobalt", "amber", "arctic", "emerald", "rust", "obsidian"]
+        },
+        "upgrades": { "$ref": "#/entities/TankUpgrades" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastActive": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "callsign", "invitePopupsEnabled", "loadoutId", "paintId", "upgrades", "updatedAt", "lastActive"]
+    },
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Non-PII public game profile for signed-in players (no email or phone).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "displayNameLower": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "loadoutId": { "type": "string", "enum": ["sandstorm", "viper", "ironclad"] },
+        "hullColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "upgrades": { "$ref": "#/entities/TankUpgrades" },
+        "online": { "type": "boolean" },
+        "searchable": { "type": "boolean" },
+        "currentRoomCode": { "type": "string", "maxLength": 8 },
+        "lastSeen": { "type": "string", "format": "date-time" },
+        "lastActive": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "displayNameLower", "photoURL", "loadoutId", "hullColor", "upgrades", "online", "searchable", "currentRoomCode", "lastSeen", "lastActive"]
+    },
+    "FriendEntry": {
+      "title": "FriendEntry",
+      "description": "Owner-managed friend entry synchronized after an accepted friend request.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "friendUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "friendUid", "displayName", "photoURL", "addedAt"]
+    },
+    "RecentPlayerEntry": {
+      "title": "RecentPlayerEntry",
+      "description": "Owner-managed recently played opponent or teammate.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "peerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "hullColor": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+        "loadoutId": { "type": "string", "enum": ["sandstorm", "viper", "ironclad"] },
+        "lastMode": { "type": "string", "enum": ["ffa", "team"] },
+        "playedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "peerUid", "displayName", "photoURL", "hullColor", "loadoutId", "lastMode", "playedAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend request between two signed-in players with expiration and status transitions.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "fromPhoto": { "type": "string", "maxLength": 512 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "fromPhoto", "toUid", "toName", "status", "createdAt", "expiresAt", "updatedAt"]
+    },
+    "TeamInvite": {
+      "title": "TeamInvite",
+      "description": "Room team invite for 2v2 or 4v4 battles with expiration and status transitions.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "fromPhoto": { "type": "string", "maxLength": 512 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 8, "pattern": "^[A-Z0-9]+$" },
+        "teamSize": { "type": "integer", "enum": [2, 4] },
+        "mapId": { "type": "string", "enum": ["desert", "alpine", "valley"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "expired", "cancelled"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "fromPhoto", "toUid", "roomCode", "teamSize", "mapId", "status", "createdAt", "expiresAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Private owner settings, loadout, paint, invite popup toggle, and tank upgrade points."
+    },
+    "/users/{uid}/friends/{friendUid}": {
+      "schema": { "$ref": "#/entities/FriendEntry" },
+      "description": "Owner-isolated list of confirmed friends."
+    },
+    "/users/{uid}/recentPlayers/{peerUid}": {
+      "schema": { "$ref": "#/entities/RecentPlayerEntry" },
+      "description": "Owner-isolated list of recently played players."
+    },
+    "/playerProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Public-to-signed-in game profiles containing no PII."
+    },
+    "/friendRequests/{reqId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Pending and resolved friend requests between two players."
+    },
+    "/teamInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/TeamInvite" },
+      "description": "Time-bounded 2v2 and 4v4 room team invitations."
+    }
+  }
+}

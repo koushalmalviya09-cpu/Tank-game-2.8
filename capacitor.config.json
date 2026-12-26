@@ -1,0 +1,8 @@
+{
+  "appId": "com.tankrush.game",
+  "appName": "Tank Rush!",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

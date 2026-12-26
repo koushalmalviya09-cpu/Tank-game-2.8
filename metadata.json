@@ -1,0 +1,6 @@
+{
+  "name": "Tank Rush!",
+  "description": "High-impact 3D online multiplayer tank battle with Free-For-All and Team Battle modes, voice chat, Desert Outpost, Arctic Glacier Base, and Redline Valley mega map.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -165,60 +165,62 @@ jobs:
                   src = src.replace(/package\s+[^;]+;/, (m) => `${m}\n${imp}`);
                 }
               }
-              const method = `
-    // TANK_RUSH_VOICE_AUDIO_SETUP
-    private void configureVoiceAudio() {
-        try {
-            setVolumeControlStream(AudioManager.STREAM_MUSIC);
-            if (this.bridge != null && this.bridge.getWebView() != null) {
-                WebSettings ws = this.bridge.getWebView().getSettings();
-                ws.setMediaPlaybackRequiresUserGesture(false);
-            }
-            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-            if (am != null) {
-                am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {
-                        if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                            am.setCommunicationDevice(dev);
-                            break;
-                        }
-                    }
-                } else {
-                    am.setSpeakerphoneOn(true);
-                }
-            }
-        } catch (Exception ignored) {}
-    }
-
-    @Override
-    public void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        configureVoiceAudio();
-    }
-
-    @Override
-    public void onResume() {
-        super.onResume();
-        configureVoiceAudio();
-    }
-
-    @Override
-    public void onPause() {
-        try {
-            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-            if (am != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    am.clearCommunicationDevice();
-                } else {
-                    am.setSpeakerphoneOn(false);
-                }
-                am.setMode(AudioManager.MODE_NORMAL);
-            }
-        } catch (Exception ignored) {}
-        super.onPause();
-    }
-`;
+              const method = [
+                '',
+                '    // TANK_RUSH_VOICE_AUDIO_SETUP',
+                '    private void configureVoiceAudio() {',
+                '        try {',
+                '            setVolumeControlStream(AudioManager.STREAM_MUSIC);',
+                '            if (this.bridge != null && this.bridge.getWebView() != null) {',
+                '                WebSettings ws = this.bridge.getWebView().getSettings();',
+                '                ws.setMediaPlaybackRequiresUserGesture(false);',
+                '            }',
+                '            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);',
+                '            if (am != null) {',
+                '                am.setMode(AudioManager.MODE_IN_COMMUNICATION);',
+                '                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {',
+                '                    for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {',
+                '                        if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {',
+                '                            am.setCommunicationDevice(dev);',
+                '                            break;',
+                '                        }',
+                '                    }',
+                '                } else {',
+                '                    am.setSpeakerphoneOn(true);',
+                '                }',
+                '            }',
+                '        } catch (Exception ignored) {}',
+                '    }',
+                '',
+                '    @Override',
+                '    public void onCreate(Bundle savedInstanceState) {',
+                '        super.onCreate(savedInstanceState);',
+                '        configureVoiceAudio();',
+                '    }',
+                '',
+                '    @Override',
+                '    public void onResume() {',
+                '        super.onResume();',
+                '        configureVoiceAudio();',
+                '    }',
+                '',
+                '    @Override',
+                '    public void onPause() {',
+                '        try {',
+                '            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);',
+                '            if (am != null) {',
+                '                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {',
+                '                    am.clearCommunicationDevice();',
+                '                } else {',
+                '                    am.setSpeakerphoneOn(false);',
+                '                }',
+                '                am.setMode(AudioManager.MODE_NORMAL);',
+                '            }',
+                '        } catch (Exception ignored) {}',
+                '        super.onPause();',
+                '    }',
+                '',
+              ].join('\n');
               if (/(public|protected)\s+void\s+onCreate\s*\(/.test(src)) {
                 src = src.replace(
                   /super\.onCreate\([^)]*\);/,

@@ -1298,6 +1298,7 @@ export class IronjawVoiceManager {
           st.connectedAt = performance.now();
           st.lastInboundAdvanceAt = performance.now();
         }
+        this.iceRestarted.delete(peerId);
         this.p2pConnected.add(peerId);
         this.emit();
       } else if (state === 'failed' || ice === 'failed') {
@@ -1491,6 +1492,7 @@ export class IronjawVoiceManager {
   private closePeer(peerId: string): void {
     this.makingOffer.delete(peerId);
     this.p2pConnected.delete(peerId);
+    this.iceRestarted.delete(peerId);
     this.pendingIce.delete(peerId);
     this.disconnectRemoteAnalyser(peerId);
     const pc = this.peers.get(peerId);

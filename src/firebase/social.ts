@@ -495,6 +495,7 @@ export async function signOutUser(uid?: string): Promise<void> {
         online: false,
         currentRoomCode: '',
         lastSeen: serverTimestamp(),
+        lastActive: serverTimestamp(),
       });
     } catch {
       // ignore if profile does not exist yet
@@ -509,7 +510,10 @@ export async function signOutUser(uid?: string): Promise<void> {
   }
 }
 
-export async function loadUserSettings(uid: string): Promise<StoredUserSettings | null> {
+export async function loadUserSettings(
+  uid: string,
+  isAnonymous = false,
+): Promise<StoredUserSettings | null> {
   const path = `users/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users', uid));
@@ -526,6 +530,12 @@ export async function loadUserSettings(uid: string): Promise<StoredUserSettings 
       upgrades: sanitizeUpgrades(d.upgrades),
     };
   } catch (error) {
+    if (isAnonymous && isPermissionDenied(error)) {
+      console.warn(
+        `Guest settings read blocked by live Firestore rules for ${path}. Publish updated firestore.rules to enable guest sync.`,
+      );
+      return null;
+    }
     handleFirestoreError(error, OperationType.GET, path);
     return null;
   }
@@ -616,6 +626,7 @@ export async function updatePresence(
   uid: string,
   online: boolean,
   currentRoomCode?: string,
+  isAnonymous = false,
 ): Promise<void> {
   const path = `playerProfiles/${uid}`;
   try {
@@ -623,20 +634,32 @@ export async function updatePresence(
       online,
       currentRoomCode: cleanRoomCode(currentRoomCode),
       lastSeen: serverTimestamp(),
-      ...(online ? { lastActive: serverTimestamp() } : {}),
+      lastActive: serverTimestamp(),
     });
   } catch (error) {
+    if (isAnonymous && isPermissionDenied(error)) {
+      console.warn(`Guest presence update blocked by live Firestore rules for ${path}.`);
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function touchLastActive(uid: string, online = true): Promise<void> {
+export async function touchLastActive(
+  uid: string,
+  online = true,
+  isAnonymous = false,
+): Promise<void> {
   try {
     await updateDoc(doc(db, 'users', uid), {
       lastActive: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isAnonymous && isPermissionDenied(error)) {
+      console.warn(`Guest lastActive update blocked by live Firestore rules for users/${uid}.`);
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
   }
   try {
@@ -646,6 +669,10 @@ export async function touchLastActive(uid: string, online = true): Promise<void>
       ...(online ? { online: true } : {}),
     });
   } catch (error) {
+    if (isAnonymous && isPermissionDenied(error)) {
+      console.warn(`Guest lastActive update blocked by live Firestore rules for playerProfiles/${uid}.`);
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `playerProfiles/${uid}`);
   }
 }
@@ -1129,6 +1156,7 @@ export function subscribeSocialState(
           addedAt: serverTimestamp(),
         });
       })().catch((err) => {
+        syncedAccepted.delete(item.toUid);
         handleFirestoreError(err, OperationType.WRITE, `users/${uid}/friends/${item.toUid}`);
       });
     }

@@ -346,6 +346,7 @@ export default function App() {
   const cloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingInviteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const profileReadyUidRef = useRef<string | null>(null);
+  const socialUnsubRef = useRef<(() => void) | null>(null);
   const upgradesRef = useRef<TankUpgrades>(upgrades);
   const authUserRef = useRef<User | null>(null);
   const profileRef = useRef({ playerName, loadoutId, paintId, invitePopupsEnabled });
@@ -372,14 +373,13 @@ export default function App() {
 
   // Firebase Auth listener + social subscriptions
   useEffect(() => {
-    let socialUnsub: (() => void) | null = null;
     let authGen = 0;
     let disposed = false;
     const unsubAuth = onAuthStateChanged(auth, (user) => {
       const gen = ++authGen;
-      if (socialUnsub) {
-        socialUnsub();
-        socialUnsub = null;
+      if (socialUnsubRef.current) {
+        socialUnsubRef.current();
+        socialUnsubRef.current = null;
       }
       profileReadyUidRef.current = null;
       setAuthUser(user);
@@ -393,7 +393,7 @@ export default function App() {
         return;
       }
       void (async () => {
-        const stored = await loadUserSettings(user.uid);
+        const stored = await loadUserSettings(user.uid, user.isAnonymous);
         if (disposed || gen !== authGen) return;
         let saved = false;
         if (stored) {
@@ -439,9 +439,9 @@ export default function App() {
           return;
         }
         profileReadyUidRef.current = user.uid;
-        void updatePresence(user.uid, true, roomRef.current?.code || '');
+        void updatePresence(user.uid, true, roomRef.current?.code || '', user.isAnonymous);
         if (!user.isAnonymous) {
-          socialUnsub = subscribeSocialState(user, {
+          socialUnsubRef.current = subscribeSocialState(user, {
             onFriends: setFriends,
             onRecent: setFbRecentPlayers,
             onInvites: setInvites,
@@ -460,7 +460,10 @@ export default function App() {
       disposed = true;
       authGen += 1;
       unsubAuth();
-      if (socialUnsub) socialUnsub();
+      if (socialUnsubRef.current) {
+        socialUnsubRef.current();
+        socialUnsubRef.current = null;
+      }
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (cloudSaveTimerRef.current) clearTimeout(cloudSaveTimerRef.current);
       if (pendingInviteTimerRef.current) clearTimeout(pendingInviteTimerRef.current);
@@ -477,7 +480,7 @@ export default function App() {
       const now = Date.now();
       if (now - lastTouchAt < 2 * 60 * 1000) return;
       lastTouchAt = now;
-      void touchLastActive(authUser.uid, true);
+      void touchLastActive(authUser.uid, true, authUser.isAnonymous);
     };
     const intervalId = window.setInterval(maybeTouch, 10 * 60 * 1000);
     const onVis = () => {
@@ -503,7 +506,7 @@ export default function App() {
   // Update presence when room code changes (only after initial profile save completes)
   useEffect(() => {
     if (!authUser || profileReadyUidRef.current !== authUser.uid) return;
-    void updatePresence(authUser.uid, true, room?.code || '');
+    void updatePresence(authUser.uid, true, room?.code || '', authUser.isAnonymous);
   }, [authUser, room?.code]);
 
   // Flush queued friend team-invite once the newly created room arrives
@@ -1119,6 +1122,18 @@ export default function App() {
       });
       if (saved) {
         profileReadyUidRef.current = refreshed.uid;
+        if (socialUnsubRef.current) {
+          socialUnsubRef.current();
+          socialUnsubRef.current = null;
+        }
+        if (!refreshed.isAnonymous) {
+          socialUnsubRef.current = subscribeSocialState(refreshed, {
+            onFriends: setFriends,
+            onRecent: setFbRecentPlayers,
+            onInvites: setInvites,
+            onOutgoingFriendUids: setOutgoingFriendUids,
+          });
+        }
       }
       showLobbyToast('Guest linked to Google');
     } finally {
@@ -1129,6 +1144,7 @@ export default function App() {
   const handleSignOut = async () => {
     try {
       await signOutUser(authUser?.uid);
+      profileReadyUidRef.current = null;
       showLobbyToast('Signed out');
     } catch (err) {
       const code = err instanceof AuthSignInError ? err.code : 'auth/unknown';

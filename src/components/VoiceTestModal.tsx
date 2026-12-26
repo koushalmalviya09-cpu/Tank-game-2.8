@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Mic,
@@ -59,20 +59,24 @@ export const VoiceTestModal: React.FC<VoiceTestModalProps> = ({
   const [diag, setDiag] = useState<VoiceDiagnosticsSnapshot | null>(null);
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testingSound, setTestingSound] = useState(false);
+  const getDiagRef = useRef(getDiagnostics);
+  const onStopMicRef = useRef(onStopMicTest);
+  getDiagRef.current = getDiagnostics;
+  onStopMicRef.current = onStopMicTest;
 
   useEffect(() => {
     if (!open) return;
     setTestResult(null);
     const refresh = () => {
-      setDiag(getDiagnostics());
+      setDiag(getDiagRef.current());
     };
     refresh();
     const id = window.setInterval(refresh, 150);
     return () => {
       window.clearInterval(id);
-      onStopMicTest();
+      onStopMicRef.current();
     };
-  }, [open, getDiagnostics, onStopMicTest]);
+  }, [open]);
 
   if (!open) return null;
 

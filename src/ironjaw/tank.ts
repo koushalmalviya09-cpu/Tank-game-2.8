@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 export interface TankRig {
   root: THREE.Group;
@@ -31,6 +33,9 @@ export interface TankRig {
   setAllyHighlight: (isAlly: boolean, teamColor?: number) => void;
   setShieldActive: (active: boolean) => void;
   setPalette: (hullHex: string, camoHex: string, turretHex: string) => void;
+  attachQuaterniusModel: (gltf: GLTF, castShadow: boolean) => boolean;
+  detachQuaterniusModel: () => void;
+  setShadowEnabled: (castShadow: boolean) => void;
   dispose: () => void;
 }
 
@@ -739,14 +744,315 @@ export function createTankRig(
     }
   };
 
+  // Track procedural visual parts so Quaternius GLB can swap in/out on Desert only
+  const proceduralParts: THREE.Object3D[] = [];
+  const boostFlameSet = new Set<THREE.Object3D>(boostFlames);
+  const keepAlways = new Set<THREE.Object3D>([
+    selfGroup,
+    muzzleFlash,
+    muzzleRing,
+    muzzleAnchor,
+    gunPivot,
+    barrelGroup,
+    hullBody,
+    turretBody,
+  ]);
+  for (const child of hull.children) {
+    if (!keepAlways.has(child)) proceduralParts.push(child);
+  }
+  for (const child of hullBody.children) {
+    if (!boostFlameSet.has(child)) proceduralParts.push(child);
+  }
+  for (const child of turretBody.children) {
+    if (!keepAlways.has(child)) proceduralParts.push(child);
+  }
+  for (const child of barrelGroup.children) {
+    if (!keepAlways.has(child)) proceduralParts.push(child);
+  }
+
+  const defaultTurretPos = turret.position.clone();
+  const defaultGunPivotPos = gunPivot.position.clone();
+  const defaultMuzzleAnchorPos = muzzleAnchor.position.clone();
+  const defaultMuzzleFlashPos = muzzleFlash.position.clone();
+  const defaultMuzzleRingPos = muzzleRing.position.clone();
+  const defaultLabelY = labelSprite.position.y;
+  const proceduralShadowMeshes: THREE.Mesh[] = [];
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh && obj.castShadow) {
+      proceduralShadowMeshes.push(obj);
+    }
+  });
+
+  let activeHullHex = hullHex;
+  let activeCamoHex = camoHex;
+  let activeTurretHex = turretHex;
+  let customHullGroup: THREE.Group | null = null;
+  let customTurretGroup: THREE.Group | null = null;
+  let customGunGroup: THREE.Group | null = null;
+  let customShadowMeshes: THREE.Mesh[] = [];
+  let customMaterials: Array<{
+    mat: THREE.MeshStandardMaterial;
+    role: 'hull' | 'hullLight' | 'turret' | 'turretLight' | 'camo' | 'detail' | 'wheel';
+  }> = [];
+
+  const applyCustomPalette = (hHex: string, cHex: string, tHex: string) => {
+    const hCol = new THREE.Color(hHex);
+    const hLight = hCol.clone().offsetHSL(0, -0.04, 0.08);
+    const tCol = new THREE.Color(tHex);
+    const tLight = tCol.clone().offsetHSL(0, -0.04, 0.08);
+    const cCol = new THREE.Color(cHex);
+    const detailCol = new THREE.Color(cHex).lerp(new THREE.Color(0x26292e), 0.55);
+    const wheelCol = new THREE.Color(0x363a40);
+    for (const entry of customMaterials) {
+      if (entry.role === 'hull') entry.mat.color.copy(hCol);
+      else if (entry.role === 'hullLight') entry.mat.color.copy(hLight);
+      else if (entry.role === 'turret') entry.mat.color.copy(tCol);
+      else if (entry.role === 'turretLight') entry.mat.color.copy(tLight);
+      else if (entry.role === 'camo') entry.mat.color.copy(cCol);
+      else if (entry.role === 'detail') entry.mat.color.copy(detailCol);
+      else entry.mat.color.copy(wheelCol);
+    }
+  };
+
+  const classifyMaterial = (
+    name: string,
+    isTurretPart: boolean,
+  ): 'hull' | 'hullLight' | 'turret' | 'turretLight' | 'camo' | 'detail' | 'wheel' => {
+    if (/wheel/i.test(name)) return 'wheel';
+    if (/detail/i.test(name)) return 'detail';
+    if (/dark/i.test(name)) return 'camo';
+    if (/light/i.test(name)) return isTurretPart ? 'turretLight' : 'hullLight';
+    return isTurretPart ? 'turret' : 'hull';
+  };
+
+  const detachQuaterniusModel = () => {
+    if (customHullGroup) {
+      hullBody.remove(customHullGroup);
+      customHullGroup = null;
+    }
+    if (customTurretGroup) {
+      turretBody.remove(customTurretGroup);
+      customTurretGroup = null;
+    }
+    if (customGunGroup) {
+      barrelGroup.remove(customGunGroup);
+      customGunGroup = null;
+    }
+    for (const entry of customMaterials) {
+      entry.mat.dispose();
+    }
+    customMaterials = [];
+    customShadowMeshes = [];
+
+    turret.position.copy(defaultTurretPos);
+    gunPivot.position.copy(defaultGunPivotPos);
+    muzzleAnchor.position.copy(defaultMuzzleAnchorPos);
+    muzzleFlash.position.copy(defaultMuzzleFlashPos);
+    muzzleRing.position.copy(defaultMuzzleRingPos);
+    labelSprite.position.y = defaultLabelY;
+
+    for (const part of proceduralParts) {
+      part.visible = true;
+    }
+  };
+
+  const attachQuaterniusModel = (gltf: GLTF, shouldCastShadow: boolean): boolean => {
+    detachQuaterniusModel();
+
+    const cloned = SkeletonUtils.clone(gltf.scene) as THREE.Group;
+    cloned.updateMatrixWorld(true);
+
+    const turretNode = cloned.getObjectByName('Tank_Turret');
+    const gunNode = cloned.getObjectByName('Tank_Gun');
+    const bodyNode = cloned.getObjectByName('Tank_body');
+    if (!turretNode || !gunNode || !bodyNode) {
+      return false;
+    }
+
+    // Orient Quaternius model (-X forward) to match Tank Rush rig (+Z forward)
+    const orientationWrap = new THREE.Group();
+    orientationWrap.rotation.y = Math.PI / 2;
+    orientationWrap.add(cloned);
+    orientationWrap.updateMatrixWorld(true);
+
+    // Measure hull+tracks bounding box to scale to procedural tank footprint (~5.6 units long)
+    const hullBox = new THREE.Box3();
+    for (const partName of ['Tank_body', 'TrackMesh.R', 'TrackMesh.L']) {
+      const obj = cloned.getObjectByName(partName);
+      if (obj) hullBox.expandByObject(obj);
+    }
+    if (hullBox.isEmpty()) hullBox.expandByObject(orientationWrap);
+    const hullSize = hullBox.getSize(new THREE.Vector3());
+    const hullLength = Math.max(hullSize.z, 0.001);
+    const scale = 5.65 / hullLength;
+
+    const hullCenter = hullBox.getCenter(new THREE.Vector3());
+    // Compute turret & gun world positions in orientationWrap space BEFORE detaching them
+    const turretWorldPos = new THREE.Vector3();
+    turretNode.getWorldPosition(turretWorldPos);
+    const gunWorldPos = new THREE.Vector3();
+    gunNode.getWorldPosition(gunWorldPos);
+
+    // Transform helper: orientationWrap local -> scaled & centered hull rig coordinates
+    const toRigSpace = (p: THREE.Vector3) =>
+      new THREE.Vector3(
+        (p.x - hullCenter.x) * scale,
+        (p.y - hullBox.min.y) * scale,
+        (p.z - hullCenter.z) * scale,
+      );
+
+    const turretRigPos = toRigSpace(turretWorldPos);
+    const gunRigPos = toRigSpace(gunWorldPos);
+
+    // Helper to wrap an extracted sibling node cleanly preserving its world rotation
+    const extractToPivot = (node: THREE.Object3D, isTurretPart: boolean): THREE.Group => {
+      const worldQuat = new THREE.Quaternion();
+      const worldScale = new THREE.Vector3();
+      node.getWorldQuaternion(worldQuat);
+      node.getWorldScale(worldScale);
+      node.parent?.remove(node);
+      node.position.set(0, 0, 0);
+      node.quaternion.copy(worldQuat);
+      node.scale.copy(worldScale).multiplyScalar(scale);
+
+      const wrapper = new THREE.Group();
+      wrapper.add(node);
+      wrapper.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = shouldCastShadow;
+          obj.receiveShadow = true;
+          customShadowMeshes.push(obj);
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          const clonedMats = mats.map((m) => {
+            if (m instanceof THREE.MeshStandardMaterial) {
+              const cm = m.clone();
+              cm.roughness = 0.48;
+              cm.metalness = 0.42;
+              customMaterials.push({ mat: cm, role: classifyMaterial(m.name || '', isTurretPart) });
+              return cm;
+            }
+            return m.clone();
+          });
+          obj.material = Array.isArray(obj.material) ? clonedMats : clonedMats[0];
+        }
+      });
+      return wrapper;
+    };
+
+    // Extract Tank_Turret (Y rotation) and Tank_Gun (X elevation) BEFORE mounting hull
+    customTurretGroup = extractToPivot(turretNode, true);
+    customGunGroup = extractToPivot(gunNode, true);
+
+    // Configure remaining hull/tracks/armature
+    orientationWrap.scale.setScalar(scale);
+    orientationWrap.position.set(
+      -hullCenter.x * scale,
+      -hullBox.min.y * scale,
+      -hullCenter.z * scale,
+    );
+    orientationWrap.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.castShadow = shouldCastShadow;
+        obj.receiveShadow = true;
+        customShadowMeshes.push(obj);
+        if (obj instanceof THREE.SkinnedMesh) {
+          obj.frustumCulled = false;
+        }
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        const clonedMats = mats.map((m) => {
+          if (m instanceof THREE.MeshStandardMaterial) {
+            const cm = m.clone();
+            cm.roughness = 0.52;
+            cm.metalness = 0.38;
+            customMaterials.push({ mat: cm, role: classifyMaterial(m.name || '', false) });
+            return cm;
+          }
+          return m.clone();
+        });
+        obj.material = Array.isArray(obj.material) ? clonedMats : clonedMats[0];
+      }
+    });
+
+    customHullGroup = new THREE.Group();
+    customHullGroup.add(orientationWrap);
+    hullBody.add(customHullGroup);
+
+    // Reparent turret and gun cleanly onto existing TankRig pivots so yaw/pitch/recoil work identically
+    turret.position.copy(turretRigPos);
+    turretBody.add(customTurretGroup);
+
+    gunPivot.position.set(
+      gunRigPos.x - turretRigPos.x,
+      gunRigPos.y - turretRigPos.y,
+      gunRigPos.z - turretRigPos.z,
+    );
+    barrelGroup.add(customGunGroup);
+    customGunGroup.updateMatrixWorld(true);
+
+    // Measure gun length along local +Z so muzzle flash/ring/anchor sit right at the tip
+    customGunGroup.updateMatrixWorld(true);
+    const invGunWorld = new THREE.Matrix4().copy(customGunGroup.matrixWorld).invert();
+    const tmpBox = new THREE.Box3();
+    customGunGroup.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        o.geometry.computeBoundingBox();
+        if (o.geometry.boundingBox) {
+          const b = o.geometry.boundingBox;
+          const relMat = new THREE.Matrix4().multiplyMatrices(invGunWorld, o.matrixWorld);
+          const corner = new THREE.Vector3();
+          for (let ix = 0; ix < 2; ix++) {
+            for (let iy = 0; iy < 2; iy++) {
+              for (let iz = 0; iz < 2; iz++) {
+                corner.set(ix ? b.max.x : b.min.x, iy ? b.max.y : b.min.y, iz ? b.max.z : b.min.z);
+                corner.applyMatrix4(relMat);
+                tmpBox.expandByPoint(corner);
+              }
+            }
+          }
+        }
+      }
+    });
+    const exactTipZ = !tmpBox.isEmpty() ? Math.max(2.0, tmpBox.max.z) : 3.5;
+    muzzleFlash.position.set(0, 0, exactTipZ + 0.02);
+    muzzleRing.position.set(0, 0, exactTipZ + 0.12);
+    muzzleAnchor.position.set(0, 0, exactTipZ + 0.16);
+
+    // Keep floating tag cleanly above Quaternius turret roof
+    const turretBox = new THREE.Box3().setFromObject(customTurretGroup);
+    const totalTopY = !turretBox.isEmpty() ? turretBox.max.y : 2.9;
+    labelSprite.position.y = Math.max(defaultLabelY, totalTopY + 1.05);
+
+    for (const part of proceduralParts) {
+      part.visible = false;
+    }
+    applyCustomPalette(activeHullHex, activeCamoHex, activeTurretHex);
+    return true;
+  };
+
+  const setShadowEnabled = (shouldCast: boolean) => {
+    for (const m of proceduralShadowMeshes) {
+      m.castShadow = shouldCast;
+    }
+    for (const m of customShadowMeshes) {
+      m.castShadow = shouldCast;
+    }
+  };
+
   const setPalette = (hHex: string, cHex: string, tHex: string) => {
+    activeHullHex = hHex;
+    activeCamoHex = cHex;
+    activeTurretHex = tHex;
     hullMat.color.set(hHex);
     camoMat.color.set(cHex);
     turretMat.color.set(tHex);
     gunBarrelMat.color.set(tHex);
+    if (customMaterials.length > 0) {
+      applyCustomPalette(hHex, cHex, tHex);
+    }
   };
 
   const dispose = () => {
+    detachQuaterniusModel();
     trackMap?.dispose();
     trackBumpClone?.dispose();
     tagTex.dispose();
@@ -782,6 +1088,9 @@ export function createTankRig(
     setAllyHighlight,
     setShieldActive,
     setPalette,
+    attachQuaterniusModel,
+    detachQuaterniusModel,
+    setShadowEnabled,
     dispose,
   };
 }

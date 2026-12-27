@@ -726,6 +726,7 @@ export async function sendFriendRequest(
   senderCallsign: string,
   target: { uid: string; displayName: string },
 ): Promise<'sent' | 'error'> {
+  if (sender.isAnonymous) return 'error';
   if (!target.uid || target.uid === sender.uid) return 'error';
   const reqId = makePairId(sender.uid, target.uid);
   const path = `friendRequests/${reqId}`;
@@ -799,6 +800,7 @@ export async function respondFriendRequest(
   action: 'accepted' | 'rejected',
   peer: { uid: string; displayName: string; photoURL: string },
 ): Promise<boolean> {
+  if (user.isAnonymous) return false;
   const path = `friendRequests/${requestId}`;
   try {
     const ref = doc(db, 'friendRequests', requestId);
@@ -848,6 +850,7 @@ export async function sendTeamInvite(
   teamSize: TeamSize,
   mapId: MapId,
 ): Promise<boolean> {
+  if (sender.isAnonymous) return false;
   const code = cleanRoomCode(roomCode);
   if (!toUid || toUid === sender.uid || !code) return false;
   const inviteId = `${sender.uid.slice(0, 28)}_${toUid.slice(0, 28)}_${code}`;

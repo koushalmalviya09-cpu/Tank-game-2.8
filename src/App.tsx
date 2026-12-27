@@ -100,6 +100,11 @@ const INITIAL_VOICE_STATUS: VoiceStatusSnapshot = {
   connectedPeerCount: 0,
   relayActive: false,
   playbackBlocked: false,
+  micPermission: 'unknown',
+  peerState: 'idle',
+  localLevel: 0,
+  remoteLevel: 0,
+  turnConfigured: false,
 };
 
 const INITIAL_HUD: HudSnapshot = {
@@ -266,6 +271,13 @@ export default function App() {
       return normalizeQuality(localStorage.getItem('ironjaw_quality'));
     } catch {
       return 'high';
+    }
+  });
+  const [showFps, setShowFps] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ironjaw_show_fps') === '1';
+    } catch {
+      return false;
     }
   });
   const [upgrades, setUpgrades] = useState<TankUpgrades>(() => {
@@ -511,7 +523,7 @@ export default function App() {
 
   // Flush queued friend team-invite once the newly created room arrives
   useEffect(() => {
-    if (!pendingTeamInviteUid || !room?.code || !authUser) return;
+    if (!pendingTeamInviteUid || !room?.code || !authUser || authUser.isAnonymous) return;
     if (pendingInviteTimerRef.current) {
       clearTimeout(pendingInviteTimerRef.current);
       pendingInviteTimerRef.current = null;
@@ -882,23 +894,29 @@ export default function App() {
     });
     voiceRef.current = voice;
 
-    const engine = new IronjawEngine(container, mp, {
-      onHudUpdate: (snap) => setHud(snap),
-      onPhaseChange: (nextPhase) => setPhase(nextPhase),
-      onRoundEnd: (finalBoard) => {
-        setRoundMeta({ mode: 'ffa', teamKills: { blue: 0, red: 0 }, winningTeam: null });
-        setResults(finalBoard);
-        setPhase('ROUND_OVER');
-        const isMvp = finalBoard.length > 0 && finalBoard[0].isSelf;
-        engineRef.current?.audio.playMatchEnd(isMvp, isMvp);
+    const engine = new IronjawEngine(
+      container,
+      mp,
+      {
+        onHudUpdate: (snap) => setHud(snap),
+        onPhaseChange: (nextPhase) => setPhase(nextPhase),
+        onRoundEnd: (finalBoard) => {
+          setRoundMeta({ mode: 'ffa', teamKills: { blue: 0, red: 0 }, winningTeam: null });
+          setResults(finalBoard);
+          setPhase('ROUND_OVER');
+          const isMvp = finalBoard.length > 0 && finalBoard[0].isSelf;
+          engineRef.current?.audio.playMatchEnd(isMvp, isMvp);
+        },
       },
-    });
+      mapId,
+    );
 
     mpRef.current = mp;
     engineRef.current = engine;
     engine.setProfile(playerName, loadoutId, paintId, upgradesRef.current);
     engine.setCameraMode(cameraMode);
     engine.setQuality(quality);
+    engine.setShowFps(showFps);
     engine.applyLighting(lighting);
     engine.setMap(mapId);
     mp.connect();
@@ -1154,7 +1172,8 @@ export default function App() {
   };
 
   const handleInviteFriend = (friend: FriendProfile) => {
-    if (!authUser) {
+    if (!authUser || authUser.isAnonymous) {
+      showLobbyToast('Sign in with Google to invite friends');
       void handleSignIn();
       return;
     }
@@ -1196,7 +1215,10 @@ export default function App() {
   };
 
   const handleAcceptInvite = async (inv: InvitePopupItem) => {
-    if (!authUser) return;
+    if (!authUser || authUser.isAnonymous) {
+      showLobbyToast('Sign in with Google to accept invites');
+      return;
+    }
     if (inv.expiresAtMs <= Date.now()) {
       setDismissedInviteIds((prev) => new Set(prev).add(inv.id));
       showLobbyToast('Invite expired');
@@ -1235,13 +1257,13 @@ export default function App() {
 
   const handleRejectInvite = async (inv: InvitePopupItem) => {
     setDismissedInviteIds((prev) => new Set(prev).add(inv.id));
-    if (inv.kind === 'friend' && authUser) {
+    if (inv.kind === 'friend' && authUser && !authUser.isAnonymous) {
       await respondFriendRequest(authUser, inv.id, 'rejected', {
         uid: inv.fromUid,
         displayName: inv.fromName,
         photoURL: inv.fromPhoto,
       });
-    } else if (inv.kind === 'team') {
+    } else if (inv.kind === 'team' && authUser && !authUser.isAnonymous) {
       await respondTeamInvite(inv.id, 'rejected');
     }
   };
@@ -1303,6 +1325,19 @@ export default function App() {
       // ignore
     }
     engineRef.current?.setQuality(next);
+  };
+
+  const handleToggleShowFps = () => {
+    setShowFps((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('ironjaw_show_fps', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      engineRef.current?.setShowFps(next);
+      return next;
+    });
   };
 
   const handlePlaySolo = () => {
@@ -1557,7 +1592,7 @@ export default function App() {
             <FriendsPanel
               collapsed={friendsCollapsed}
               onToggleCollapse={() => setFriendsCollapsed((v) => !v)}
-              signedIn={Boolean(authUser)}
+              signedIn={Boolean(authUser && !authUser.isAnonymous)}
               signingIn={signingIn}
               friends={friends}
               recentPlayers={[
@@ -1570,7 +1605,8 @@ export default function App() {
               onSignIn={() => void handleSignIn()}
               onInviteFriend={handleInviteFriend}
               onAddFriendByProfile={async (target) => {
-                if (!authUser) {
+                if (!authUser || authUser.isAnonymous) {
+                  showLobbyToast('Sign in with Google to add friends');
                   await handleSignIn();
                   return;
                 }
@@ -1578,7 +1614,7 @@ export default function App() {
                 if (res === 'sent') showLobbyToast(`Friend request sent to ${target.displayName}`);
               }}
               onSearchPlayers={async (term) => {
-                if (!authUser) return [];
+                if (!authUser || authUser.isAnonymous) return [];
                 return searchPlayersByName(term, authUser.uid);
               }}
               onInviteToTeam={() => {
@@ -2497,12 +2533,14 @@ export default function App() {
           mpRef.current?.updateSettings(settings);
         }}
         onVoiceJoin={(channel) => {
+          voiceRef.current?.unlockPlayback();
           void voiceRef.current?.join(channel);
         }}
         onVoiceLeave={() => {
           voiceRef.current?.leave(true);
         }}
         onVoiceToggleMute={() => {
+          voiceRef.current?.unlockPlayback();
           voiceRef.current?.toggleMute();
         }}
         onVoiceChannelChange={(channel) => {
@@ -2547,12 +2585,15 @@ export default function App() {
         muted={muted}
         sfxVolume={sfxVolume}
         invitePopupsEnabled={invitePopupsEnabled}
+        showFps={showFps}
+        fps={showFps ? hud?.fps : undefined}
         onQualityChange={handleQualityChange}
         onLightingChange={handleLightingChange}
         onCameraChange={handleCameraChange}
         onToggleMute={handleToggleMute}
         onSfxVolumeChange={handleSfxVolumeChange}
         onToggleInvitePopups={handleToggleInvitePopups}
+        onToggleShowFps={handleToggleShowFps}
         onOpenVoiceTest={() => setVoiceTestOpen(true)}
         onClose={() => setSettingsOpen(false)}
       />

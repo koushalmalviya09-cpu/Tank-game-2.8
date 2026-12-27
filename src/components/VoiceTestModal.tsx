@@ -167,7 +167,9 @@ export const VoiceTestModal: React.FC<VoiceTestModalProps> = ({
               />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#9fb0c2] tabular-nums">
-              <span>Frames processed: {diag?.micFramesProcessed ?? 0}</span>
+              <span>
+                Perm: {diag?.micPermission ?? 'unknown'} · Peer: {diag?.peerState ?? 'idle'} · TURN: {diag?.turnConfigured ? 'ON' : 'STUN only'} · Frames: {diag?.micFramesProcessed ?? 0}
+              </span>
               {!diag?.active && (
                 <button
                   type="button"

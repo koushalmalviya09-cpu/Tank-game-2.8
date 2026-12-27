@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import type { DesertAssetBundle } from '../assets/desertAssets';
 import type { DesertTextures } from './textures';
-import type { BoxObstacle, MapId } from './types';
+import type { BoxObstacle, GraphicsQuality, MapId } from './types';
 
 export const MAP_HALF_EXTENT = 120; // Default 240x240 battlefield
 export const VALLEY_HALF_EXTENT = 600; // Expansive 1200x1200 mega theater
@@ -67,6 +68,8 @@ export interface BattleMap {
   ambientSpeedY: number;
   ambientDriftX: number;
   onAnimate?: (elapsed: number, dt: number) => void;
+  applyDesertAssets?: (bundle: DesertAssetBundle, quality: GraphicsQuality) => void;
+  setPropQuality?: (quality: GraphicsQuality) => void;
   dispose: () => void;
 }
 
@@ -1126,8 +1129,11 @@ export function createDesertOutpostMap(textures: DesertTextures): BattleMap {
     [56, -42, 16, 3.8, 4.2, 2],
     [44, -66, 4.2, 3.8, 14, 0],
   ];
+  const containerMeshes: THREE.Mesh[] = [];
   containerSpecs.forEach(([x, z, sx, sy, sz, matIdx, yBase], i) => {
-    addBox(`cont_${i}`, x, z, sx, sy, sz, containerMats[matIdx], 'container', yBase || 0);
+    containerMeshes.push(
+      addBox(`cont_${i}`, x, z, sx, sy, sz, containerMats[matIdx], 'container', yBase || 0),
+    );
   });
 
   // 4. Concrete Jersey Blast Walls
@@ -1518,6 +1524,299 @@ export function createDesertOutpostMap(textures: DesertTextures): BattleMap {
   const ambientPoints = createAmbientParticles(textures.dustPuff, 240, 0xead2a8, 1.35, 0.34, 18);
   group.add(ambientPoints);
 
+  // 12. Desert-only lazy GLB/PBR asset hooks (zero effect on Alpine or Valley)
+  let instancedPropGroups: Array<{
+    meshes: THREE.InstancedMesh[];
+    fullCount: number;
+    lowCount: number;
+  }> = [];
+  let desertPropsGroup: THREE.Group | null = null;
+  let activeQuality: GraphicsQuality = 'high';
+  let assetsApplied = false;
+
+  const isClearOfSpawnsAndCrates = (x: number, z: number, spawnClear = 10, crateClear = 6.5): boolean => {
+    for (const sp of DEFAULT_SPAWN_POINTS) {
+      if (Math.hypot(x - sp.x, z - sp.z) < spawnClear) return false;
+    }
+    for (const cr of DEFAULT_CRATE_SPOTS) {
+      if (Math.hypot(x - cr.x, z - cr.z) < crateClear) return false;
+    }
+    return true;
+  };
+
+  const buildInstancedPropFromGltf = (
+    gltfScene: THREE.Group,
+    placements: Array<{ x: number; z: number; yaw: number; scale: number }>,
+    targetHeight: number,
+    lowFraction: number,
+    castShadow: boolean,
+  ): THREE.InstancedMesh[] => {
+    const valid = placements.filter((p) => isClearOfSpawnsAndCrates(p.x, p.z));
+    if (valid.length === 0) return [];
+
+    gltfScene.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(gltfScene);
+    const size = box.getSize(new THREE.Vector3());
+    const baseScale = targetHeight / Math.max(size.y, 0.001);
+    const minY = box.min.y;
+    const centerX = (box.min.x + box.max.x) * 0.5;
+    const centerZ = (box.min.z + box.max.z) * 0.5;
+
+    const extracted: Array<{ geo: THREE.BufferGeometry; mat: THREE.Material }> = [];
+    const invRoot = new THREE.Matrix4().copy(gltfScene.matrixWorld).invert();
+    const localMat = new THREE.Matrix4();
+    gltfScene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.geometry) {
+        const g = obj.geometry.clone();
+        localMat.multiplyMatrices(invRoot, obj.matrixWorld);
+        g.applyMatrix4(localMat);
+        g.translate(-centerX, -minY, -centerZ);
+        g.scale(baseScale, baseScale, baseScale);
+        g.computeBoundingSphere();
+        const srcMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+        const m = srcMat.clone();
+        extracted.push({ geo: g, mat: m });
+      }
+    });
+
+    const created: THREE.InstancedMesh[] = [];
+    const tmp = new THREE.Object3D();
+    for (const part of extracted) {
+      const inst = new THREE.InstancedMesh(part.geo, part.mat, valid.length);
+      valid.forEach((p, idx) => {
+        tmp.position.set(p.x, 0, p.z);
+        tmp.rotation.set(0, p.yaw, 0);
+        tmp.scale.setScalar(p.scale);
+        tmp.updateMatrix();
+        inst.setMatrixAt(idx, tmp.matrix);
+      });
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      inst.castShadow = castShadow;
+      inst.receiveShadow = true;
+      const lowCount = Math.max(1, Math.round(valid.length * lowFraction));
+      inst.count = activeQuality === 'low' ? lowCount : valid.length;
+      created.push(inst);
+    }
+    if (created.length > 0) {
+      instancedPropGroups.push({
+        meshes: created,
+        fullCount: valid.length,
+        lowCount: Math.max(1, Math.round(valid.length * lowFraction)),
+      });
+    }
+    return created;
+  };
+
+  const setPropQuality = (quality: GraphicsQuality) => {
+    activeQuality = quality;
+    const cast = quality !== 'low';
+    for (const pg of instancedPropGroups) {
+      for (const m of pg.meshes) {
+        m.count = quality === 'low' ? pg.lowCount : pg.fullCount;
+        m.castShadow = cast;
+      }
+    }
+    ground.receiveShadow = true;
+  };
+
+  const applyDesertAssets = (bundle: DesertAssetBundle, quality: GraphicsQuality) => {
+    if (assetsApplied) {
+      setPropQuality(quality);
+      return;
+    }
+    assetsApplied = true;
+    activeQuality = quality;
+    const cast = quality !== 'low';
+
+    // A) Blended gravelly_sand + rocky_trail PBR ground (keeps shadows, fog & lighting)
+    if (bundle.gravellySand) {
+      const gs = bundle.gravellySand;
+      gs.diff.repeat.set(42, 42);
+      gs.nor.repeat.set(42, 42);
+      gs.arm.repeat.set(42, 42);
+      gs.arm.channel = 0;
+
+      groundMat.map = gs.diff;
+      groundMat.normalMap = gs.nor;
+      groundMat.normalScale = new THREE.Vector2(0.85, 0.85);
+      groundMat.roughnessMap = gs.arm;
+      groundMat.aoMap = gs.arm;
+      groundMat.aoMapIntensity = 0.68;
+      groundMat.bumpMap = null;
+      groundMat.roughness = 1.0;
+      groundMat.metalness = 0.0;
+
+      if (bundle.rockyTrail) {
+        const rt = bundle.rockyTrail;
+        groundMat.customProgramCacheKey = () => 'desert-ground-blend-v1';
+        groundMat.onBeforeCompile = (shader) => {
+          shader.uniforms.uRockyDiff = { value: rt.diff };
+          shader.uniforms.uRockyNor = { value: rt.nor };
+          shader.uniforms.uRockyArm = { value: rt.arm };
+          shader.uniforms.uRockyScale = { value: 0.045 };
+
+          shader.vertexShader = shader.vertexShader
+            .replace(
+              '#include <common>',
+              `#include <common>
+varying vec2 vBlendWorldXZ;`,
+            )
+            .replace(
+              '#include <worldpos_vertex>',
+              `#include <worldpos_vertex>
+vBlendWorldXZ = (modelMatrix * vec4(transformed, 1.0)).xz;`,
+            );
+
+          shader.fragmentShader = shader.fragmentShader
+            .replace(
+              '#include <common>',
+              `#include <common>
+uniform sampler2D uRockyDiff;
+uniform sampler2D uRockyNor;
+uniform sampler2D uRockyArm;
+uniform float uRockyScale;
+varying vec2 vBlendWorldXZ;
+float desertHash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+float desertNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(desertHash(i), desertHash(i + vec2(1.0, 0.0)), f.x),
+    mix(desertHash(i + vec2(0.0, 1.0)), desertHash(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+float desertTrailMask(vec2 xz) {
+  float n = desertNoise(xz * 0.028) * 0.65 + desertNoise(xz * 0.085) * 0.35;
+  float crossBand = max(
+    smoothstep(34.0, 10.0, abs(xz.x)),
+    smoothstep(34.0, 10.0, abs(xz.y))
+  );
+  float centerPad = smoothstep(82.0, 26.0, length(xz));
+  return clamp(max(crossBand * 0.72, centerPad * 0.55) * (0.6 + n * 0.7) + smoothstep(0.58, 0.85, n) * 0.5, 0.0, 1.0);
+}`,
+            )
+            .replace(
+              '#include <map_fragment>',
+              `#include <map_fragment>
+float dMask = desertTrailMask(vBlendWorldXZ);
+vec2 rUv = vBlendWorldXZ * uRockyScale;
+vec3 rDiffLin = pow(texture2D(uRockyDiff, rUv).rgb, vec3(2.2));
+diffuseColor.rgb = mix(diffuseColor.rgb, rDiffLin, dMask);`,
+            )
+            .replace(
+              '#include <roughnessmap_fragment>',
+              `#include <roughnessmap_fragment>
+float rRough = texture2D(uRockyArm, vBlendWorldXZ * uRockyScale).g;
+roughnessFactor = mix(roughnessFactor, rRough, dMask);`,
+            )
+            .replace(
+              '#include <normal_fragment_maps>',
+              `#ifdef USE_NORMALMAP_TANGENTSPACE
+  vec3 mapN = texture2D(normalMap, vNormalMapUv).xyz * 2.0 - 1.0;
+  vec3 rMapN = texture2D(uRockyNor, vBlendWorldXZ * uRockyScale).xyz * 2.0 - 1.0;
+  mapN = mix(mapN, rMapN, dMask);
+  mapN.xy *= normalScale;
+  normal = normalize(tbn * mapN);
+#endif`,
+            )
+            .replace(
+              '#include <aomap_fragment>',
+              `#ifdef USE_AOMAP
+  float baseAo = texture2D(aoMap, vAoMapUv).r;
+  float rAo = texture2D(uRockyArm, vBlendWorldXZ * uRockyScale).r;
+  float ambientOcclusion = (mix(baseAo, rAo, dMask) - 1.0) * aoMapIntensity + 1.0;
+  reflectedLight.indirectDiffuse *= ambientOcclusion;
+#endif`,
+            );
+        };
+      }
+      groundMat.needsUpdate = true;
+    }
+
+    // B) Rusty metal grid PBR textures on existing shipping containers
+    if (bundle.rustyMetal) {
+      const rm = bundle.rustyMetal;
+      rm.diff.repeat.set(2, 1);
+      rm.arm.repeat.set(2, 1);
+      rm.ao.repeat.set(2, 1);
+      rm.ao.channel = 0;
+
+      const tints = [0xc9c29e, 0xd9a188, 0x99aebf];
+      containerMats.forEach((mat, idx) => {
+        mat.map = rm.diff;
+        mat.roughnessMap = rm.arm;
+        mat.metalnessMap = rm.arm;
+        mat.aoMap = rm.ao;
+        mat.aoMapIntensity = 0.85;
+        mat.bumpMap = null;
+        mat.color.setHex(tints[idx % tints.length]);
+        mat.roughness = 0.96;
+        mat.metalness = 0.65;
+        mat.needsUpdate = true;
+      });
+      containerMeshes.forEach((cm) => {
+        cm.receiveShadow = true;
+      });
+    }
+
+    // C) Instanced Desert Props (barrel.glb, road_barrier.glb, utility_box.glb)
+    // Placed strictly beside existing obstacles/shoulders, avoiding all spawns & pickups.
+    if (bundle.barrel || bundle.roadBarrier || bundle.utilityBox) {
+      desertPropsGroup = new THREE.Group();
+      group.add(desertPropsGroup);
+
+      if (bundle.barrel) {
+        drumInst.visible = false;
+        const barrelPlacements = drumCoords.map(([x, z], idx) => ({
+          x,
+          z,
+          yaw: idx * 0.85,
+          scale: 0.94 + (idx % 3) * 0.08,
+        }));
+        const meshes = buildInstancedPropFromGltf(bundle.barrel.scene, barrelPlacements, 1.48, 0.45, cast);
+        meshes.forEach((m) => desertPropsGroup!.add(m));
+      }
+
+      if (bundle.roadBarrier) {
+        // Modest count because road_barrier.glb has ~31k verts; scaled further down on Low quality
+        const barrierPlacements: Array<{ x: number; z: number; yaw: number; scale: number }> = [
+          { x: -12.6, z: -18, yaw: Math.PI / 2, scale: 1.0 },
+          { x: 12.6, z: 18, yaw: Math.PI / 2, scale: 1.0 },
+          { x: -18, z: 12.6, yaw: 0, scale: 1.0 },
+          { x: 18, z: -12.6, yaw: 0, scale: 1.0 },
+          { x: -12.6, z: 54, yaw: Math.PI / 2, scale: 1.0 },
+          { x: 12.6, z: -54, yaw: Math.PI / 2, scale: 1.0 },
+          { x: -62, z: -12.6, yaw: 0, scale: 1.0 },
+          { x: 62, z: 12.6, yaw: 0, scale: 1.0 },
+          { x: -46, z: -36, yaw: 0.35, scale: 1.0 },
+          { x: 46, z: 36, yaw: 0.35, scale: 1.0 },
+        ];
+        const meshes = buildInstancedPropFromGltf(bundle.roadBarrier.scene, barrierPlacements, 1.38, 0.4, cast);
+        meshes.forEach((m) => desertPropsGroup!.add(m));
+      }
+
+      if (bundle.utilityBox) {
+        const boxPlacements: Array<{ x: number; z: number; yaw: number; scale: number }> = [
+          { x: -15.2, z: -26.5, yaw: 0, scale: 1.0 },
+          { x: 15.2, z: 26.5, yaw: Math.PI, scale: 1.0 },
+          { x: -57, z: -69, yaw: Math.PI / 2, scale: 1.0 },
+          { x: 57, z: 69, yaw: -Math.PI / 2, scale: 1.0 },
+          { x: -60, z: 72, yaw: 0, scale: 1.0 },
+          { x: 61, z: -71, yaw: Math.PI, scale: 1.0 },
+          { x: -34, z: -14.2, yaw: Math.PI / 2, scale: 0.95 },
+          { x: 34, z: 14.2, yaw: -Math.PI / 2, scale: 0.95 },
+        ];
+        const meshes = buildInstancedPropFromGltf(bundle.utilityBox.scene, boxPlacements, 1.65, 0.5, cast);
+        meshes.forEach((m) => desertPropsGroup!.add(m));
+      }
+    }
+  };
+
   return {
     mapId: 'desert',
     halfExtent: MAP_HALF_EXTENT,
@@ -1531,7 +1830,13 @@ export function createDesertOutpostMap(textures: DesertTextures): BattleMap {
     ambientPoints,
     ambientSpeedY: -0.35,
     ambientDriftX: 3.2,
-    dispose: () => disposeGroup(group),
+    applyDesertAssets,
+    setPropQuality,
+    dispose: () => {
+      instancedPropGroups = [];
+      desertPropsGroup = null;
+      disposeGroup(group);
+    },
   };
 }
 

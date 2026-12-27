@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { DesertAssetLoader, type DesertAssetBundle } from '../assets/desertAssets';
 import { IronjawAudio } from './audio';
 import { createBattlefieldMap, type BattleMap } from './map';
 import type { IronjawMultiplayerClient } from './multiplayer';
@@ -152,34 +153,34 @@ const LIGHTING: Record<
   }
 > = {
   golden: {
-    bg: 0xdfb98e,
-    fogColor: 0xdfb98e,
-    fogNear: 126,
-    fogFar: 510,
-    sunColor: 0xffd394,
+    bg: 0xd9c2a0,
+    fogColor: 0xe6cda8,
+    fogNear: 128,
+    fogFar: 520,
+    sunColor: 0xffd08a,
     sunInt: 3.15,
     sunPos: [-92, 58, -84],
-    hemiSky: 0x8bc0eb,
+    hemiSky: 0x7cb9f0,
     hemiGround: 0x9b7448,
     hemiInt: 1.02,
-    skyTop: 0x2f6096,
-    skyHorizon: 0xefd0a8,
-    exposure: 1.08,
+    skyTop: 0x1e60b5,
+    skyHorizon: 0xdcebf7,
+    exposure: 1.06,
   },
   midday: {
-    bg: 0xdccdb6,
-    fogColor: 0xdfcfb8,
-    fogNear: 140,
-    fogFar: 550,
+    bg: 0xcbe0f0,
+    fogColor: 0xdde8f2,
+    fogNear: 142,
+    fogFar: 560,
     sunColor: 0xfffaf0,
     sunInt: 2.95,
     sunPos: [38, 96, 32],
     hemiSky: 0x8ec8f5,
     hemiGround: 0xb89c72,
     hemiInt: 1.06,
-    skyTop: 0x216ab8,
-    skyHorizon: 0xe2ecf2,
-    exposure: 1.05,
+    skyTop: 0x1b62bd,
+    skyHorizon: 0xe2eff9,
+    exposure: 1.04,
   },
   duststorm: {
     bg: 0xbc8c58,
@@ -355,7 +356,16 @@ export class IronjawEngine {
   private lightingPreset: LightingPreset = 'golden';
   private quality: GraphicsQuality = 'high';
   private isMobileTouch = false;
+  private maxAniso = 1;
   private envTex: THREE.Texture;
+  private desertLoader = new DesertAssetLoader();
+  private desertBundle: DesertAssetBundle | null = null;
+  private desertEnvTarget: THREE.WebGLRenderTarget | null = null;
+  private desertLoadGen = 0;
+  private showFps = false;
+  private fpsSmooth = 60;
+  private fpsFrames = 0;
+  private fpsAccum = 0;
   readonly audio = new IronjawAudio();
   private mp: IronjawMultiplayerClient;
   private callbacks: IronjawEngineCallbacks;
@@ -439,10 +449,16 @@ export class IronjawEngine {
   private lastMouseY: number | null = null;
   private contextLostHandler: (e: Event) => void;
 
-  constructor(container: HTMLElement, mp: IronjawMultiplayerClient, callbacks: IronjawEngineCallbacks) {
+  constructor(
+    container: HTMLElement,
+    mp: IronjawMultiplayerClient,
+    callbacks: IronjawEngineCallbacks,
+    initialMapId: MapId = 'desert',
+  ) {
     this.container = container;
     this.mp = mp;
     this.callbacks = callbacks;
+    this.mapId = initialMapId;
 
     this.isSoftwareGl = (() => {
       const gl = document.createElement('canvas').getContext('webgl2');
@@ -463,7 +479,7 @@ export class IronjawEngine {
     this.renderer.toneMappingExposure = 1.04;
     this.isMobileTouch = window.matchMedia('(pointer: coarse)').matches;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, this.isMobileTouch ? 1.35 : 1.75),
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
     );
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -520,8 +536,8 @@ export class IronjawEngine {
     this.muzzleLight = new THREE.PointLight(0xffc966, 0, 22);
     this.scene.add(this.muzzleLight);
 
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    this.textures = createDesertTextures(maxAniso);
+    this.maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.textures = createDesertTextures(this.maxAniso);
     this.map = createBattlefieldMap(this.mapId, this.textures);
     this.scene.add(this.map.group);
 
@@ -529,6 +545,7 @@ export class IronjawEngine {
     this.initPools();
     this.rebuildCratesForMap();
     this.spawnLobbyShowcase();
+    this.loadDesertAssetsIfNeeded();
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -537,6 +554,63 @@ export class IronjawEngine {
     this.bindEvents();
     this.lastTs = performance.now();
     this.loop();
+  }
+
+  private loadDesertAssetsIfNeeded(): void {
+    if (this.mapId !== 'desert' || this.disposed) return;
+    if (this.desertBundle) {
+      this.applyDesertBundleToScene(this.desertBundle);
+      return;
+    }
+    const myGen = ++this.desertLoadGen;
+    this.desertLoader
+      .loadAll(this.maxAniso, this.quality)
+      .then((bundle) => {
+        if (this.disposed || this.mapId !== 'desert' || this.desertLoadGen !== myGen) return;
+        this.desertBundle = bundle;
+        this.applyDesertBundleToScene(bundle);
+      })
+      .catch(() => {
+        // Soft fallback: procedural Desert textures, tank, and clear blue sky dome remain active
+      });
+  }
+
+  private applyDesertBundleToScene(bundle: DesertAssetBundle): void {
+    this.map.applyDesertAssets?.(bundle, this.quality);
+
+    if (bundle.envExr && !this.desertEnvTarget) {
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer);
+        pmrem.compileEquirectangularShader();
+        this.desertEnvTarget = pmrem.fromEquirectangular(bundle.envExr);
+        this.scene.environment = this.desertEnvTarget.texture;
+        pmrem.dispose();
+      } catch {
+        // Keep RoomEnvironment fallback
+        this.scene.environment = this.envTex;
+      }
+    }
+
+    if (bundle.tankMain) {
+      const cast = !this.isSoftwareGl && this.quality !== 'low';
+      for (const t of this.tanks.values()) {
+        t.rig.attachQuaterniusModel(bundle.tankMain, cast);
+      }
+    }
+  }
+
+  private releaseDesertAssets(): void {
+    this.desertLoadGen += 1;
+    for (const t of this.tanks.values()) {
+      t.rig.detachQuaterniusModel();
+    }
+    this.scene.environment = this.envTex;
+    if (this.desertEnvTarget) {
+      this.desertEnvTarget.dispose();
+      this.desertEnvTarget = null;
+    }
+    this.desertBundle = null;
+    this.desertLoader.dispose();
   }
 
   private initPools(): void {
@@ -660,6 +734,10 @@ export class IronjawEngine {
 
   setMap(nextMapId: MapId): void {
     if (this.mapId === nextMapId) return;
+    const leavingDesert = this.mapId === 'desert' && nextMapId !== 'desert';
+    if (leavingDesert) {
+      this.releaseDesertAssets();
+    }
     this.mapId = nextMapId;
     this.scene.remove(this.map.group);
     this.map.dispose();
@@ -672,6 +750,9 @@ export class IronjawEngine {
     if (this.phase === 'TITLE' || this.phase === 'LOBBY') {
       this.spawnLobbyShowcase();
     }
+    if (nextMapId === 'desert') {
+      this.loadDesertAssetsIfNeeded();
+    }
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
@@ -681,9 +762,11 @@ export class IronjawEngine {
   setQuality(q: GraphicsQuality): void {
     this.quality = q;
     this.map.ambientPoints.visible = q !== 'low';
+    this.map.setPropQuality?.(q);
+    this.desertLoader.updateAnisotropy(this.maxAniso, q);
     if (!this.isSoftwareGl) {
       const dpr = window.devicePixelRatio || 1;
-      const cap = q === 'high' ? (this.isMobileTouch ? 1.45 : 1.85) : 1.0;
+      const cap = q === 'high' ? 2.0 : q === 'medium' ? 1.5 : 1.0;
       this.renderer.setPixelRatio(Math.min(dpr, cap));
       const enableShadows = q !== 'low';
       this.renderer.shadowMap.enabled = enableShadows;
@@ -692,17 +775,27 @@ export class IronjawEngine {
         const box = c.mesh.children[0];
         if (box) box.castShadow = enableShadows;
       });
+      for (const t of this.tanks.values()) {
+        t.rig.setShadowEnabled(enableShadows);
+      }
       if (enableShadows) {
-        const res = this.isMobileTouch ? 1024 : 2048;
+        const res = q === 'high' ? (this.isMobileTouch ? 1024 : 2048) : 1024;
         if (this.sunLight.shadow.mapSize.x !== res) {
           this.sunLight.shadow.mapSize.set(res, res);
           this.sunLight.shadow.map?.dispose();
           this.sunLight.shadow.map = null;
         }
-        this.sunLight.shadow.radius = 2.6;
+        this.sunLight.shadow.radius = q === 'high' ? 2.6 : 1.8;
       }
       this.renderer.shadowMap.needsUpdate = true;
     }
+  }
+
+  setShowFps(show: boolean): void {
+    this.showFps = show;
+    this.fpsFrames = 0;
+    this.fpsAccum = 0;
+    this.pushHud(true);
   }
 
   setPingMs(ms: number | null): void {
@@ -843,7 +936,7 @@ export class IronjawEngine {
       paint.camoAccent,
       paint.turretColor,
       this.textures.contactShadow,
-      !this.isSoftwareGl,
+      !this.isSoftwareGl && this.quality !== 'low',
       this.textures.armorBump,
       {
         armorBump: this.textures.armorBump,
@@ -852,6 +945,9 @@ export class IronjawEngine {
         trackBump: this.textures.trackBump,
       },
     );
+    if (this.mapId === 'desert' && this.desertBundle?.tankMain) {
+      rig.attachQuaterniusModel(this.desertBundle.tankMain, !this.isSoftwareGl && this.quality !== 'low');
+    }
     rig.root.position.set(opts.x, 0, opts.z);
     rig.hull.rotation.y = opts.yaw;
     rig.turret.rotation.y = opts.yaw;
@@ -2510,6 +2606,7 @@ export class IronjawEngine {
       selfTeam: this.selfTeam,
       teamKills: { ...this.teamKills },
       pingMs: this.pingMs,
+      fps: this.showFps ? Math.round(this.fpsSmooth) : undefined,
     });
   }
 
@@ -2555,6 +2652,16 @@ export class IronjawEngine {
     );
 
     this.renderer.render(this.scene, this.camera);
+    if (this.showFps) {
+      this.fpsFrames += 1;
+      this.fpsAccum += dt;
+      if (this.fpsAccum >= 0.35) {
+        const instFps = this.fpsFrames / this.fpsAccum;
+        this.fpsSmooth = this.fpsSmooth * 0.45 + instFps * 0.55;
+        this.fpsFrames = 0;
+        this.fpsAccum = 0;
+      }
+    }
     this.pushHud(false);
     this.scheduleNextFrame();
   }
@@ -2763,6 +2870,7 @@ export class IronjawEngine {
     this.crates = [];
 
     this.clearTanks();
+    this.releaseDesertAssets();
     this.map.dispose();
     this.textures.dispose();
     this.envTex.dispose();

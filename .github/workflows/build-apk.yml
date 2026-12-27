@@ -30,6 +30,9 @@ jobs:
       - name: Build web app
         env:
           VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+          VITE_TURN_URLS: ${{ vars.VITE_TURN_URLS }}
+          VITE_TURN_USERNAME: ${{ secrets.VITE_TURN_USERNAME }}
+          VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
         run: npm run build
 
       - name: Install Capacitor Android tooling
@@ -136,6 +139,12 @@ jobs:
               );
             }
           }
+          if (!xml.includes('android.hardware.microphone')) {
+            xml = xml.replace(
+              '<application',
+              '    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n    <application',
+            );
+          }
           if (!xml.includes('android:screenOrientation=')) {
             xml = xml.replace(
               /(<activity\b[^>]*android:name="[^"]*MainActivity")/,
@@ -144,97 +153,11 @@ jobs:
           }
           fs.writeFileSync(p, xml, 'utf8');
 
-          const mainActPaths = [
-            'android/app/src/main/java/com/tankrush/game/MainActivity.java',
-            'android/app/src/main/java/com/tankrush/game/MainActivity.kt',
-          ];
-          for (const mp of mainActPaths) {
-            if (!fs.existsSync(mp)) continue;
-            let src = fs.readFileSync(mp, 'utf8');
-            if (src.includes('TANK_RUSH_VOICE_AUDIO_SETUP')) continue;
-            if (mp.endsWith('.java')) {
-              const imports = [
-                'import android.media.AudioDeviceInfo;',
-                'import android.media.AudioManager;',
-                'import android.os.Build;',
-                'import android.os.Bundle;',
-                'import android.webkit.WebSettings;',
-              ];
-              for (const imp of imports) {
-                if (!src.includes(imp)) {
-                  src = src.replace(/package\s+[^;]+;/, (m) => `${m}\n${imp}`);
-                }
-              }
-              const method = [
-                '',
-                '    // TANK_RUSH_VOICE_AUDIO_SETUP',
-                '    private void configureVoiceAudio() {',
-                '        try {',
-                '            setVolumeControlStream(AudioManager.STREAM_MUSIC);',
-                '            if (this.bridge != null && this.bridge.getWebView() != null) {',
-                '                WebSettings ws = this.bridge.getWebView().getSettings();',
-                '                ws.setMediaPlaybackRequiresUserGesture(false);',
-                '            }',
-                '            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);',
-                '            if (am != null) {',
-                '                am.setMode(AudioManager.MODE_IN_COMMUNICATION);',
-                '                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {',
-                '                    for (AudioDeviceInfo dev : am.getAvailableCommunicationDevices()) {',
-                '                        if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {',
-                '                            am.setCommunicationDevice(dev);',
-                '                            break;',
-                '                        }',
-                '                    }',
-                '                } else {',
-                '                    am.setSpeakerphoneOn(true);',
-                '                }',
-                '            }',
-                '        } catch (Exception ignored) {}',
-                '    }',
-                '',
-                '    @Override',
-                '    public void onCreate(Bundle savedInstanceState) {',
-                '        super.onCreate(savedInstanceState);',
-                '        configureVoiceAudio();',
-                '    }',
-                '',
-                '    @Override',
-                '    public void onResume() {',
-                '        super.onResume();',
-                '        configureVoiceAudio();',
-                '    }',
-                '',
-                '    @Override',
-                '    public void onPause() {',
-                '        try {',
-                '            AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);',
-                '            if (am != null) {',
-                '                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {',
-                '                    am.clearCommunicationDevice();',
-                '                } else {',
-                '                    am.setSpeakerphoneOn(false);',
-                '                }',
-                '                am.setMode(AudioManager.MODE_NORMAL);',
-                '            }',
-                '        } catch (Exception ignored) {}',
-                '        super.onPause();',
-                '    }',
-                '',
-              ].join('\n');
-              if (/(public|protected)\s+void\s+onCreate\s*\(/.test(src)) {
-                src = src.replace(
-                  /super\.onCreate\([^)]*\);/,
-                  (m) => `${m}\n        configureVoiceAudio();`,
-                );
-                src = src.replace(
-                  /}\s*$/,
-                  method.replace(/\n\s*@Override\s*public void onCreate[\s\S]*?}\n/, '\n') + '\n}\n',
-                );
-              } else {
-                src = src.replace(/}\s*$/, `${method}\n}\n`);
-              }
-              fs.writeFileSync(mp, src, 'utf8');
-            }
+          const wrapperMain = 'android-wrapper/MainActivity.java';
+          const targetMain = 'android/app/src/main/java/com/tankrush/game/MainActivity.java';
+          if (fs.existsSync(wrapperMain) && fs.existsSync('android/app/src/main/java/com/tankrush/game')) {
+            fs.copyFileSync(wrapperMain, targetMain);
+            console.log('Installed MainActivity.java with RESOURCE_AUDIO_CAPTURE and speakerphone voice setup.');
           }
           EOF
 

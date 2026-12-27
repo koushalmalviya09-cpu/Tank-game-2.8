@@ -21,10 +21,11 @@ export interface VoicePeerState {
 
 export type TeamSize = 2 | 4;
 
-export type GraphicsQuality = 'low' | 'high';
+export type GraphicsQuality = 'low' | 'medium' | 'high';
 
 export function normalizeQuality(value: string | null | undefined): GraphicsQuality {
   if (value === 'low' || value === 'fast') return 'low';
+  if (value === 'medium' || value === 'balanced') return 'medium';
   if (value === 'high' || value === 'ultra') return 'high';
   return 'high';
 }
@@ -389,4 +390,5 @@ export interface HudSnapshot {
   selfTeam: TeamId | null;
   teamKills: { blue: number; red: number };
   pingMs: number | null;
+  fps?: number;
 }

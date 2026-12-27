@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bell, BellOff, Camera, Mic, Settings, SlidersHorizontal, Sun, Volume2, VolumeX, X } from 'lucide-react';
+import { Activity, Bell, BellOff, Camera, Mic, Settings, SlidersHorizontal, Sun, Volume2, VolumeX, X } from 'lucide-react';
 import type { CameraMode, GraphicsQuality, LightingPreset } from '../ironjaw/types';
 
 interface SettingsModalProps {
@@ -10,19 +10,23 @@ interface SettingsModalProps {
   muted: boolean;
   sfxVolume: number;
   invitePopupsEnabled: boolean;
+  showFps: boolean;
+  fps?: number;
   onQualityChange: (q: GraphicsQuality) => void;
   onLightingChange: (l: LightingPreset) => void;
   onCameraChange: (c: CameraMode) => void;
   onToggleMute: () => void;
   onSfxVolumeChange: (v: number) => void;
   onToggleInvitePopups: () => void;
+  onToggleShowFps: () => void;
   onOpenVoiceTest?: () => void;
   onClose: () => void;
 }
 
 const QUALITY_OPTIONS: Array<{ id: GraphicsQuality; label: string; hint: string }> = [
-  { id: 'low', label: 'Low', hint: 'Smooth FPS (mid-range phones)' },
-  { id: 'high', label: 'High', hint: 'Soft shadows & crisp detail' },
+  { id: 'low', label: 'Low', hint: 'No shadows, fewer props' },
+  { id: 'medium', label: 'Medium', hint: 'Shadows, full textures' },
+  { id: 'high', label: 'High', hint: 'Full effects & detail' },
 ];
 
 const LIGHTING_OPTIONS: Array<{ id: LightingPreset; label: string; hint: string }> = [
@@ -45,12 +49,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   muted,
   sfxVolume,
   invitePopupsEnabled,
+  showFps,
+  fps,
   onQualityChange,
   onLightingChange,
   onCameraChange,
   onToggleMute,
   onSfxVolumeChange,
   onToggleInvitePopups,
+  onToggleShowFps,
   onOpenVoiceTest,
   onClose,
 }) => {
@@ -85,13 +92,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Body */}
         <div className="min-h-0 flex-1 overflow-y-auto p-3.5 [@media(min-height:481px)]:p-5 space-y-3 [@media(min-height:481px)]:space-y-4">
-          {/* Graphics Quality: Low / High */}
+          {/* Graphics Quality: Low / Medium / High */}
           <div className="space-y-2">
             <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#b0c0d0]">
               <SlidersHorizontal className="h-3.5 w-3.5 text-[#f5b82e]" />
               Graphics Quality
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               {QUALITY_OPTIONS.map((opt) => {
                 const active = quality === opt.id;
                 return (
@@ -99,22 +106,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     key={opt.id}
                     type="button"
                     onClick={() => onQualityChange(opt.id)}
-                    className={`rounded-lg border px-2.5 py-2.5 text-center transition-colors cursor-pointer ${
+                    className={`rounded-lg border px-2 py-2.5 text-center transition-colors cursor-pointer ${
                       active
                         ? 'border-[#f5b82e] bg-[#2a2314] text-white'
                         : 'border-[#344555] bg-[#1a242f] text-[#d3dde7] hover:border-[#5a7187]'
                     }`}
                   >
-                    <div className="font-display text-lg font-extrabold uppercase tracking-wide leading-tight">
+                    <div className="font-display text-base font-extrabold uppercase tracking-wide leading-tight">
                       {opt.label}
                     </div>
-                    <div className={`mt-0.5 text-[10px] ${active ? 'text-[#f5b82e]' : 'text-[#8ea0b2]'}`}>
+                    <div className={`mt-0.5 text-[10px] leading-tight ${active ? 'text-[#f5b82e]' : 'text-[#8ea0b2]'}`}>
                       {opt.hint}
                     </div>
                   </button>
                 );
               })}
             </div>
+          </div>
+
+          {/* Show FPS Toggle */}
+          <div className="flex items-center justify-between rounded-lg border border-[#344555] bg-[#1a242f] px-3.5 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <Activity className={`h-4 w-4 ${showFps ? 'text-[#f5b82e]' : 'text-[#8ea0b2]'}`} />
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wider text-white">Show FPS</span>
+                  {showFps && typeof fps === 'number' && (
+                    <span className="rounded bg-[#121a22] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#f5b82e] tabular-nums">
+                      {fps} FPS
+                    </span>
+                  )}
+                </div>
+                <div className="text-[10px] text-[#8ea0b2]">
+                  {showFps ? 'Live frame rate shown in settings' : 'Off by default'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleShowFps}
+              className={`rounded-md border px-3 py-1.5 text-[11px] font-black uppercase tracking-wider cursor-pointer transition-colors ${
+                showFps
+                  ? 'border-[#f5b82e] bg-[#f5b82e] text-[#111922] hover:bg-[#fbbf24]'
+                  : 'border-[#425466] bg-[#243240] text-[#b0c0d0] hover:text-white'
+              }`}
+            >
+              {showFps ? 'On' : 'Off'}
+            </button>
           </div>
 
           {/* Daylight / Lighting */}

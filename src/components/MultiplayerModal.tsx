@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { isPackagedAppOrigin } from '../ironjaw/multiplayer';
+import { VoiceDiagnosticsBadge } from './VoiceDiagnosticsBadge';
 import {
   computeEffectiveStats,
   DEFAULT_UPGRADES,
@@ -700,6 +701,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                     )}
                   </div>
                 </div>
+                <VoiceDiagnosticsBadge voiceStatus={voiceStatus} />
                 {voiceStatus.error && (
                   <p className="text-[11px] text-amber-300">{voiceStatus.error}</p>
                 )}

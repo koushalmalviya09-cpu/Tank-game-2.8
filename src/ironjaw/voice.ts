@@ -11,6 +11,16 @@ export interface VoiceSignalSender {
   sendVoiceRelayRequest?: (toId: string, enable: boolean) => void;
 }
 
+export type MicPermissionState = 'granted' | 'prompt' | 'denied' | 'unknown';
+export type VoicePeerSummaryState =
+  | 'idle'
+  | 'waiting'
+  | 'connecting'
+  | 'connected'
+  | 'relay'
+  | 'failed'
+  | 'disconnected';
+
 export interface VoiceStatusSnapshot {
   active: boolean;
   joining: boolean;
@@ -23,6 +33,11 @@ export interface VoiceStatusSnapshot {
   playbackBlocked: boolean;
   forceRelay?: boolean;
   autoRelayPeerCount?: number;
+  micPermission: MicPermissionState;
+  peerState: VoicePeerSummaryState;
+  localLevel: number;
+  remoteLevel: number;
+  turnConfigured: boolean;
 }
 
 export type VoiceConnectionType =
@@ -77,17 +92,52 @@ export interface VoiceDiagnosticsSnapshot {
   relayFramesReceived: number;
   relayFramesQueued: number;
   error: string | null;
+  micPermission: MicPermissionState;
+  peerState: VoicePeerSummaryState;
+  turnConfigured: boolean;
   peers: VoicePeerDiagnostic[];
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceCandidatePoolSize: 4,
-  iceServers: [
+function buildRtcConfig(): { config: RTCConfiguration; turnConfigured: boolean } {
+  const iceServers: RTCIceServer[] = [
+    // Public STUN servers (no https:// prefix — WebRTC requires stun:host:port)
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-  ],
-};
+  ];
+
+  // Optional TURN server config slot (set via .env / Vite build variables for strict mobile NATs)
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
+  const rawTurnUrls = (env.VITE_TURN_URLS ?? '').trim();
+  const turnUsername = (env.VITE_TURN_USERNAME ?? '').trim();
+  const turnCredential = (env.VITE_TURN_CREDENTIAL ?? '').trim();
+  let turnConfigured = false;
+
+  if (rawTurnUrls) {
+    const urls = rawTurnUrls
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (urls.length > 0) {
+      const turnEntry: RTCIceServer = { urls };
+      if (turnUsername) turnEntry.username = turnUsername;
+      if (turnCredential) turnEntry.credential = turnCredential;
+      iceServers.push(turnEntry);
+      turnConfigured = true;
+    }
+  }
+
+  return {
+    config: {
+      iceCandidatePoolSize: 4,
+      iceServers,
+    },
+    turnConfigured,
+  };
+}
+
+const RTC_SETUP = buildRtcConfig();
+const RTC_CONFIG: RTCConfiguration = RTC_SETUP.config;
 
 const RELAY_SAMPLE_RATE = 16000;
 const RELAY_FRAME_SIZE = 2048; // ~128ms @ 16kHz
@@ -198,6 +248,9 @@ export class IronjawVoiceManager {
   private playbackBlocked = false;
   private relayActive = false;
   private forceRelay = false;
+  private micPermission: MicPermissionState = 'unknown';
+  private permissionStatus: PermissionStatus | null = null;
+  private lastLevelEmitAt = 0;
 
   // Unified single AudioContext for mic metering, relay encode, relay playback, and test tone
   private voiceCtx: AudioContext | null = null;
@@ -239,6 +292,27 @@ export class IronjawVoiceManager {
     this.sender = sender;
     this.onStatus = onStatus;
     this.bindUnlockGestures();
+    this.watchMicPermission();
+  }
+
+  private watchMicPermission(): void {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return;
+    void navigator.permissions
+      .query({ name: 'microphone' as PermissionName })
+      .then((status) => {
+        this.permissionStatus = status;
+        const mapState = (s: PermissionState): MicPermissionState =>
+          s === 'granted' || s === 'prompt' || s === 'denied' ? s : 'unknown';
+        this.micPermission = mapState(status.state);
+        status.onchange = () => {
+          this.micPermission = mapState(status.state);
+          this.emit();
+        };
+        this.emit();
+      })
+      .catch(() => {
+        // Permissions API may not support 'microphone' on all Android WebViews
+      });
   }
 
   private bindUnlockGestures(): void {
@@ -450,6 +524,48 @@ export class IronjawVoiceManager {
     return targets;
   }
 
+  private getPeerSummaryState(): VoicePeerSummaryState {
+    if (this.joining) return 'connecting';
+    if (!this.active) return 'idle';
+    let hasRemotePeer = false;
+    let hasConnected = false;
+    let hasFailed = false;
+    let hasDisconnected = false;
+    let hasConnecting = false;
+    for (const [peerId] of this.peerStates) {
+      if (peerId === this.selfId) continue;
+      hasRemotePeer = true;
+      const pc = this.peers.get(peerId);
+      const state = pc?.connectionState ?? 'new';
+      const ice = pc?.iceConnectionState ?? 'new';
+      if (this.p2pConnected.has(peerId) || state === 'connected' || ice === 'connected' || ice === 'completed') {
+        hasConnected = true;
+      } else if (state === 'failed' || ice === 'failed') {
+        hasFailed = true;
+      } else if (state === 'disconnected' || ice === 'disconnected') {
+        hasDisconnected = true;
+      } else {
+        hasConnecting = true;
+      }
+    }
+    if (!hasRemotePeer) return 'waiting';
+    if (this.forceRelay || this.relayActive) return hasConnected ? 'connected' : 'relay';
+    if (hasConnected) return 'connected';
+    if (hasFailed) return 'failed';
+    if (hasDisconnected) return 'disconnected';
+    if (hasConnecting) return 'connecting';
+    return 'waiting';
+  }
+
+  private getMaxRemoteLevel(): number {
+    let maxLvl = 0;
+    for (const [peerId, st] of this.peerStats) {
+      if (peerId === this.selfId) continue;
+      if (st.remoteLevel > maxLvl) maxLvl = st.remoteLevel;
+    }
+    return maxLvl;
+  }
+
   private emit(): void {
     let remotePeerCount = 0;
     for (const [id] of this.peerStates) {
@@ -457,6 +573,7 @@ export class IronjawVoiceManager {
     }
     const nextRelay = this.getRelayTargetIds().length > 0;
     this.relayActive = nextRelay;
+    this.lastLevelEmitAt = performance.now();
     this.onStatus({
       active: this.active,
       joining: this.joining,
@@ -469,6 +586,11 @@ export class IronjawVoiceManager {
       playbackBlocked: this.playbackBlocked,
       forceRelay: this.forceRelay,
       autoRelayPeerCount: this.forcedRelayPeers.size,
+      micPermission: this.micPermission,
+      peerState: this.getPeerSummaryState(),
+      localLevel: this.muted ? 0 : this.lastMicLevel,
+      remoteLevel: this.getMaxRemoteLevel(),
+      turnConfigured: RTC_SETUP.turnConfigured,
     });
   }
 
@@ -567,6 +689,7 @@ export class IronjawVoiceManager {
       }
       this.micTestStream = stream;
       this.micTesting = true;
+      this.micPermission = 'granted';
       // Re-resume AudioContext after Android mic focus acquisition
       const ctx = this.ensureVoiceContext();
       if (ctx && ctx.state === 'suspended') {
@@ -578,6 +701,7 @@ export class IronjawVoiceManager {
       this.micTesting = false;
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        this.micPermission = 'denied';
         this.error = 'Mic permission denied. Allow microphone in settings to test.';
       } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         this.error = 'No microphone detected on this device.';
@@ -642,6 +766,7 @@ export class IronjawVoiceManager {
         return;
       }
       this.localStream = stream;
+      this.micPermission = 'granted';
       this.localStream.getAudioTracks().forEach((track) => {
         track.enabled = !this.muted;
       });
@@ -663,6 +788,7 @@ export class IronjawVoiceManager {
       this.active = false;
       const name = err instanceof Error ? err.name : '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        this.micPermission = 'denied';
         this.error = 'Mic permission denied. Allow microphone in settings to talk.';
       } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         this.error = 'No microphone detected on this device.';
@@ -727,6 +853,11 @@ export class IronjawVoiceManager {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    if (!muted) {
+      // Direct user gesture on Unmute: ensure AudioContext & remote <audio> are unlocked
+      this.ensureVoiceContext();
+      this.unlockPlayback();
+    }
     if (this.localStream) {
       this.localStream.getAudioTracks().forEach((t) => {
         t.enabled = !muted;
@@ -1083,6 +1214,8 @@ export class IronjawVoiceManager {
         }
 
         const nextRelay = this.getRelayTargetIds().length > 0;
+        const nowMs = performance.now();
+        const shouldEmitLevel = nowMs - this.lastLevelEmitAt >= 240;
         if (nextSpeaking !== this.speaking || nextRelay !== lastRelayState) {
           lastRelayState = nextRelay;
           if (nextSpeaking !== this.speaking) {
@@ -1091,6 +1224,8 @@ export class IronjawVoiceManager {
               this.sender.sendVoiceState({ speaking: nextSpeaking });
             }
           }
+          this.emit();
+        } else if (shouldEmitLevel && (this.active || this.micTesting)) {
           this.emit();
         }
       }, 120);
@@ -1212,8 +1347,12 @@ export class IronjawVoiceManager {
     this.peers.set(peerId, pc);
     this.getOrCreatePeerStats(peerId);
 
-    this.localStream.getTracks().forEach((track) => {
-      pc.addTrack(track, this.localStream!);
+    const existingSenders = pc.getSenders();
+    this.localStream.getAudioTracks().forEach((track) => {
+      track.enabled = !this.muted;
+      if (!existingSenders.some((sender) => sender.track === track)) {
+        pc.addTrack(track, this.localStream!);
+      }
     });
 
     pc.onicecandidate = (ev) => {
@@ -1228,7 +1367,8 @@ export class IronjawVoiceManager {
       if (!audio) {
         audio = document.createElement('audio');
         audio.autoplay = true;
-        audio.volume = 1;
+        (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+        audio.volume = 1.0;
         // Offscreen instead of hidden=true (display:none can block playback in some Android WebViews)
         audio.style.position = 'fixed';
         audio.style.left = '-9999px';
@@ -1243,12 +1383,16 @@ export class IronjawVoiceManager {
         this.remoteAudio.set(peerId, audio);
       }
       audio.srcObject = remoteStream;
-      audio.volume = 1;
+      audio.autoplay = true;
+      (audio as HTMLAudioElement & { playsInline?: boolean }).playsInline = true;
+      audio.volume = 1.0;
       audio.muted = !this.canHearPeer(peerId);
       this.trySetAudioSink(audio);
 
       const attemptPlay = () => {
         if (!audio || !audio.srcObject) return;
+        audio.volume = 1.0;
+        audio.muted = !this.canHearPeer(peerId);
         audio
           .play()
           .then(() => {
@@ -1270,7 +1414,7 @@ export class IronjawVoiceManager {
 
       // Attach non-output analyser for remote WebRTC level detection (does NOT connect to destination)
       this.disconnectRemoteAnalyser(peerId);
-      const ctx = this.voiceCtx;
+      const ctx = this.ensureVoiceContext();
       if (ctx) {
         try {
           const src = ctx.createMediaStreamSource(remoteStream);
@@ -1485,6 +1629,9 @@ export class IronjawVoiceManager {
       relayFramesReceived: this.totalRelayFramesReceived,
       relayFramesQueued: queuedCount,
       error: this.error,
+      micPermission: this.micPermission,
+      peerState: this.getPeerSummaryState(),
+      turnConfigured: RTC_SETUP.turnConfigured,
       peers: peerDiags,
     };
   }
@@ -1515,6 +1662,10 @@ export class IronjawVoiceManager {
 
   dispose(): void {
     this.unbindUnlockGestures();
+    if (this.permissionStatus) {
+      this.permissionStatus.onchange = null;
+      this.permissionStatus = null;
+    }
     this.leave(true);
     if (this.voiceCtx) {
       this.voiceCtx.close().catch(() => {});

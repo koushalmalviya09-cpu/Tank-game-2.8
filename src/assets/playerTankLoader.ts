@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { getApprovedVehicles, getVehicleEntry, type VehicleModelId } from './vehicleCatalogue';
 
 export const PLAYER_TANK_PATH = '/assets/tanks/avc_mk1.glb';
 
@@ -68,39 +69,72 @@ function disposeGltfResources(root: THREE.Object3D): void {
 }
 
 /**
- * Single cached loader strictly for the player tank GLB (avc_mk1.glb).
- * Loads once and is shared across all loadouts and all maps.
- * Fails softly to null so the procedural tank fallback always works.
+ * Single cached loader for all approved vehicle GLBs (~6.0 MB total).
+ * Fails softly per model so procedural fallbacks always remain available.
  */
 export class PlayerTankLoader {
   private loader = new GLTFLoader();
-  private cachedPromise: Promise<GLTF | null> | null = null;
-  private loadedGltf: GLTF | null = null;
+  private promises = new Map<VehicleModelId, Promise<GLTF | null>>();
+  private loaded = new Map<VehicleModelId, GLTF>();
   private generation = 0;
 
   load(): Promise<GLTF | null> {
-    if (this.cachedPromise) return this.cachedPromise;
+    return this.loadById('avc_mk1');
+  }
+
+  loadById(id: VehicleModelId): Promise<GLTF | null> {
+    const existing = this.promises.get(id);
+    if (existing) return existing;
+
+    const entry = getVehicleEntry(id);
+    if (!entry) return Promise.resolve(null);
+
     const myGen = this.generation;
-    this.cachedPromise = this.loader
-      .loadAsync(PLAYER_TANK_PATH)
+    const p = this.loader
+      .loadAsync(entry.path)
       .then((gltf) => {
         if (this.generation !== myGen) {
           disposeGltfResources(gltf.scene);
           return null;
         }
-        this.loadedGltf = gltf;
+        this.loaded.set(id, gltf);
         return gltf;
       })
-      .catch(() => null);
-    return this.cachedPromise;
+      .catch((err) => {
+        console.warn(`[TankLoader] Failed to load ${entry.path}:`, err);
+        return null;
+      });
+    this.promises.set(id, p);
+    return p;
+  }
+
+  loadAllApproved(onModelLoaded?: (id: VehicleModelId, gltf: GLTF) => void): Promise<Map<VehicleModelId, GLTF>> {
+    const approved = getApprovedVehicles();
+    return Promise.all(
+      approved.map(async (entry) => {
+        const gltf = await this.loadById(entry.id);
+        if (gltf) onModelLoaded?.(entry.id, gltf);
+        return [entry.id, gltf] as const;
+      }),
+    ).then((pairs) => {
+      const out = new Map<VehicleModelId, GLTF>();
+      for (const [id, gltf] of pairs) {
+        if (gltf) out.set(id, gltf);
+      }
+      return out;
+    });
+  }
+
+  getLoaded(id: VehicleModelId): GLTF | null {
+    return this.loaded.get(id) ?? null;
   }
 
   dispose(): void {
     this.generation += 1;
-    if (this.loadedGltf) {
-      disposeGltfResources(this.loadedGltf.scene);
-      this.loadedGltf = null;
+    for (const gltf of this.loaded.values()) {
+      disposeGltfResources(gltf.scene);
     }
-    this.cachedPromise = null;
+    this.loaded.clear();
+    this.promises.clear();
   }
 }

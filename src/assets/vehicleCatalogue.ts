@@ -1,12 +1,32 @@
+import type { TankLoadoutId } from '../shared/tankStats';
+
 export type VehicleRole = 'player' | 'future_enemy' | 'missile_update';
 
+export type VehicleModelId =
+  | 'avc_mk1'
+  | 'avc_mk2'
+  | 'armored_vehicle_mk1'
+  | 'armored_vehicle_mk2_mobile'
+  | 'tank_destroyer'
+  | 'anti_aircraft_mobile'
+  | 'rocket_artillery';
+
+export interface VehicleNodeSpec {
+  displayName: string;
+  hullNode: string;
+  turretNode: string | null;
+  cannonNode: string;
+  rocketsNode?: string;
+  radarNode?: string;
+  hasEmbeddedTextures: boolean;
+}
+
 export interface VehicleCatalogueEntry {
-  id: string;
+  id: VehicleModelId;
   fileName: string;
   path: string;
   role: VehicleRole;
   spawned: boolean;
-  /** Keep disabled until explicitly approved to wire into gameplay. */
   approved: boolean;
   triangleCount: number | null;
   sizeBytes: number | null;
@@ -16,6 +36,7 @@ export interface VehicleCatalogueEntry {
   nodeNames: string[];
   embeddedImages: number;
   loadStatus: 'missing' | 'failed' | 'loaded';
+  spec: VehicleNodeSpec;
   flaggedReason?: string;
 }
 
@@ -24,9 +45,30 @@ export const VEHICLE_TRIANGLE_LIMIT = 60_000; // 60,000 triangles per model
 export const VEHICLE_TOTAL_LIMIT_BYTES = 30 * 1024 * 1024; // 30 MB total for all tank .glb files
 
 /**
+ * Distinct active 3D vehicle models for each loadout (no firestore.rules change required).
+ */
+export const LOADOUT_MODEL_MAP: Record<TankLoadoutId, VehicleModelId> = {
+  sandstorm: 'avc_mk2',
+  viper: 'armored_vehicle_mk1',
+  ironclad: 'armored_vehicle_mk2_mobile',
+};
+
+/**
+ * All 6 lightweight approved models rotate across AI bots and showcase pads (~6.0 MB total).
+ */
+export const BOT_VEHICLE_POOL: readonly VehicleModelId[] = [
+  'avc_mk2',
+  'armored_vehicle_mk1',
+  'armored_vehicle_mk2_mobile',
+  'avc_mk1',
+  'tank_destroyer',
+  'anti_aircraft_mobile',
+];
+
+/**
  * Scanned vehicle catalogue (total: 15,982,332 bytes / 15.24 MB).
- * All 7 models are valid glTF v2 GLBs under 10 MB and under 60,000 triangles.
- * Only avc_mk1.glb is active (player tank across all loadouts and maps).
+ * 6 lightweight models (~6.0 MB total) are active across player loadouts, bots, and lobby showcase.
+ * rocket_artillery.glb (9.3 MB) remains catalogued/unspawned to keep mobile startup fast.
  */
 export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
   {
@@ -55,14 +97,22 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 0,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'AVC Mk1',
+      hullNode: 'AVC Mk1',
+      turretNode: 'Turret',
+      cannonNode: 'Cannon',
+      rocketsNode: 'anti tank rockets',
+      hasEmbeddedTextures: false,
+    },
   },
   {
     id: 'avc_mk2',
     fileName: 'AVC_Mk2.glb',
     path: '/assets/tanks/AVC_Mk2.glb',
-    role: 'future_enemy',
-    spawned: false,
-    approved: false,
+    role: 'player',
+    spawned: true,
+    approved: true,
     triangleCount: 6_300,
     sizeBytes: 1_101_284,
     hasSeparateTurretAndGun: true,
@@ -81,14 +131,21 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 3,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'AVC Mk2',
+      hullNode: 'AVC Mk2',
+      turretNode: 'Turret',
+      cannonNode: 'Cannon',
+      hasEmbeddedTextures: true,
+    },
   },
   {
     id: 'armored_vehicle_mk1',
     fileName: 'armored_vehicle_mk1.glb',
     path: '/assets/tanks/armored_vehicle_mk1.glb',
-    role: 'future_enemy',
-    spawned: false,
-    approved: false,
+    role: 'player',
+    spawned: true,
+    approved: true,
     triangleCount: 6_072,
     sizeBytes: 958_372,
     hasSeparateTurretAndGun: true,
@@ -110,14 +167,21 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 3,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'AV Mk1',
+      hullNode: 'armored vehicle Mk1',
+      turretNode: 'turret',
+      cannonNode: 'cannon',
+      hasEmbeddedTextures: true,
+    },
   },
   {
     id: 'armored_vehicle_mk2_mobile',
     fileName: 'armored_vehicle_mk2_mobile.glb',
     path: '/assets/tanks/armored_vehicle_mk2_mobile.glb',
-    role: 'future_enemy',
-    spawned: false,
-    approved: false,
+    role: 'player',
+    spawned: true,
+    approved: true,
     triangleCount: 12_432,
     sizeBytes: 1_652_916,
     hasSeparateTurretAndGun: true,
@@ -140,6 +204,13 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 3,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'AV Mk2',
+      hullNode: 'armored vehicle Mk2',
+      turretNode: 'Turret',
+      cannonNode: 'Cannon',
+      hasEmbeddedTextures: true,
+    },
   },
   {
     id: 'rocket_artillery',
@@ -168,14 +239,22 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 3,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'Rocket Artillery',
+      hullNode: 'rocket artillery',
+      turretNode: 'Gatling turret',
+      cannonNode: 'gatling base',
+      rocketsNode: 'Rocket launcher',
+      hasEmbeddedTextures: true,
+    },
   },
   {
     id: 'tank_destroyer',
     fileName: 'tank_destroyer.glb',
     path: '/assets/tanks/tank_destroyer.glb',
-    role: 'missile_update',
-    spawned: false,
-    approved: false,
+    role: 'future_enemy',
+    spawned: true,
+    approved: true,
     triangleCount: 5_974,
     sizeBytes: 967_624,
     hasSeparateTurretAndGun: false,
@@ -193,14 +272,21 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 3,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'Tank Destroyer',
+      hullNode: 'Tank Destroyer-artillery',
+      turretNode: null,
+      cannonNode: 'Cannon',
+      hasEmbeddedTextures: true,
+    },
   },
   {
     id: 'anti_aircraft_mobile',
     fileName: 'anti_aircraft_mobile.glb',
     path: '/assets/tanks/anti_aircraft_mobile.glb',
-    role: 'missile_update',
-    spawned: false,
-    approved: false,
+    role: 'future_enemy',
+    spawned: true,
+    approved: true,
     triangleCount: 5_876,
     sizeBytes: 1_169_956,
     hasSeparateTurretAndGun: true,
@@ -222,8 +308,28 @@ export const VEHICLE_CATALOGUE: readonly VehicleCatalogueEntry[] = [
     ],
     embeddedImages: 3,
     loadStatus: 'loaded',
+    spec: {
+      displayName: 'AA Mobile',
+      hullNode: 'anti aircraft',
+      turretNode: 'Turret',
+      cannonNode: 'gun turret ',
+      radarNode: 'radar',
+      hasEmbeddedTextures: true,
+    },
   },
 ];
+
+export function getApprovedVehicles(): VehicleCatalogueEntry[] {
+  return VEHICLE_CATALOGUE.filter((v) => v.approved && v.loadStatus === 'loaded');
+}
+
+export function getVehicleEntry(id: VehicleModelId): VehicleCatalogueEntry | null {
+  return VEHICLE_CATALOGUE.find((v) => v.id === id) ?? null;
+}
+
+export function getVehicleIdForLoadout(loadoutId: TankLoadoutId): VehicleModelId {
+  return LOADOUT_MODEL_MAP[loadoutId] ?? 'avc_mk2';
+}
 
 export function getApprovedPlayerVehicle(): VehicleCatalogueEntry | null {
   return (

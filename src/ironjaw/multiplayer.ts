@@ -66,9 +66,25 @@ export function normalizeWsUrl(raw: string): string | null {
   }
 }
 
+function isStaleServerUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (!lower.includes('tank-rush-') || !lower.includes('.ai.studio')) return false;
+  return !lower.includes('tank-rush-1727.ai.studio');
+}
+
 export function getSavedServerUrl(): string {
   try {
-    return localStorage.getItem(SERVER_URL_STORAGE_KEY) || '';
+    const saved = (localStorage.getItem(SERVER_URL_STORAGE_KEY) || '').trim();
+    if (!saved) return '';
+    if (isStaleServerUrl(saved)) {
+      if (isPackagedAppOrigin()) {
+        localStorage.setItem(SERVER_URL_STORAGE_KEY, DEFAULT_LIVE_SERVER_URL);
+        return DEFAULT_LIVE_SERVER_URL;
+      }
+      localStorage.removeItem(SERVER_URL_STORAGE_KEY);
+      return '';
+    }
+    return saved;
   } catch {
     return '';
   }
@@ -76,7 +92,7 @@ export function getSavedServerUrl(): string {
 
 export function getDefaultServerUrl(): string {
   const envUrl = (import.meta.env?.VITE_SERVER_URL as string | undefined) || '';
-  if (envUrl.trim()) return envUrl.trim();
+  if (envUrl.trim() && !isStaleServerUrl(envUrl)) return envUrl.trim();
   if (isPackagedAppOrigin()) return DEFAULT_LIVE_SERVER_URL;
   if (typeof window === 'undefined') return '';
   return `${window.location.protocol}//${window.location.host}`;

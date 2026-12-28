@@ -3,6 +3,12 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DesertAssetLoader, type DesertAssetBundle } from '../assets/desertAssets';
 import { PlayerTankLoader } from '../assets/playerTankLoader';
+import {
+  BOT_VEHICLE_POOL,
+  getVehicleEntry,
+  getVehicleIdForLoadout,
+  type VehicleModelId,
+} from '../assets/vehicleCatalogue';
 import { IronjawAudio } from './audio';
 import { createBattlefieldMap, type BattleMap } from './map';
 import { LobbyGarageScene, type LobbySquadMember } from './lobbyScene';
@@ -229,6 +235,7 @@ interface TankEntity {
   isBot: boolean;
   isRemote: boolean;
   team: TeamId | null;
+  modelId: VehicleModelId;
   rig: TankRig;
   x: number;
   z: number;
@@ -367,6 +374,7 @@ export class IronjawEngine {
   private desertLoadGen = 0;
   private playerTankLoader = new PlayerTankLoader();
   private avcTankGltf: GLTF | null = null;
+  private vehicleModels = new Map<VehicleModelId, GLTF>();
   private showFps = false;
   private fpsSmooth = 60;
   private fpsFrames = 0;
@@ -579,17 +587,26 @@ export class IronjawEngine {
     this.loop();
   }
 
+  private attachTankModelById(rig: TankRig, modelId: VehicleModelId, cast: boolean): boolean {
+    const gltf = this.vehicleModels.get(modelId) ?? (modelId === 'avc_mk1' ? this.avcTankGltf : null);
+    const entry = getVehicleEntry(modelId);
+    if (!gltf || !entry) return false;
+    return rig.attachVehicleModel(gltf, entry.spec, cast).attached;
+  }
+
   private loadPlayerTankModel(): void {
     this.playerTankLoader
-      .load()
-      .then((gltf) => {
-        if (this.disposed || !gltf) return;
-        this.avcTankGltf = gltf;
+      .loadAllApproved((id, gltf) => {
+        if (this.disposed) return;
+        this.vehicleModels.set(id, gltf);
+        if (id === 'avc_mk1') this.avcTankGltf = gltf;
         const cast = !this.isSoftwareGl && this.quality !== 'low';
         for (const t of this.tanks.values()) {
-          t.rig.attachAvcModel(gltf, cast);
+          if (t.modelId === id) {
+            this.attachTankModelById(t.rig, id, cast);
+          }
         }
-        this.lobbyScene.setAvcModel(gltf, cast);
+        this.lobbyScene.setVehicleModels(this.vehicleModels, cast);
       })
       .catch(() => {
         // Procedural tank fallback stays active
@@ -929,6 +946,8 @@ export class IronjawEngine {
     }
     const self = this.tanks.get(this.selfId);
     if (self) {
+      const nextModelId = getVehicleIdForLoadout(this.selfLoadout.id);
+      const modelChanged = self.modelId !== nextModelId;
       self.name = this.selfName;
       self.loadout = this.selfLoadout;
       self.paint = this.selfPaint;
@@ -936,6 +955,10 @@ export class IronjawEngine {
       self.effStats = computeEffectiveStats(self.loadout, self.upgrades);
       self.maxHp = self.effStats.maxHp;
       self.hp = this.phase === 'TITLE' || this.phase === 'LOBBY' ? self.maxHp : Math.min(self.hp, self.maxHp);
+      self.modelId = nextModelId;
+      if (modelChanged) {
+        this.attachTankModelById(self.rig, nextModelId, !this.isSoftwareGl && this.quality !== 'low');
+      }
       self.rig.setPalette(self.paint.hullColor, self.paint.camoAccent, self.paint.turretColor);
     }
     if (!this.lobbyHasSquadSync) {
@@ -993,6 +1016,7 @@ export class IronjawEngine {
     team?: TeamId | null;
     isBot: boolean;
     isRemote: boolean;
+    modelId?: VehicleModelId;
     x: number;
     z: number;
     yaw: number;
@@ -1001,6 +1025,7 @@ export class IronjawEngine {
     const paint: TankPaint = opts.paint || getPaintFromHex(opts.loadout.hullColor);
     const upgrades: TankUpgrades = opts.isBot ? { armor: 0, speed: 0, damage: 0, reload: 0 } : sanitizeUpgrades(opts.upgrades);
     const effStats = computeEffectiveStats(opts.loadout, upgrades);
+    const modelId: VehicleModelId = opts.modelId ?? getVehicleIdForLoadout(opts.loadout.id);
     const rig = createTankRig(
       paint.hullColor,
       paint.camoAccent,
@@ -1015,9 +1040,7 @@ export class IronjawEngine {
         trackBump: this.textures.trackBump,
       },
     );
-    if (this.avcTankGltf) {
-      rig.attachAvcModel(this.avcTankGltf, !this.isSoftwareGl && this.quality !== 'low');
-    }
+    this.attachTankModelById(rig, modelId, !this.isSoftwareGl && this.quality !== 'low');
     rig.root.position.set(opts.x, 0, opts.z);
     rig.hull.rotation.y = opts.yaw;
     rig.turret.rotation.y = opts.yaw;
@@ -1033,6 +1056,7 @@ export class IronjawEngine {
       isBot: opts.isBot,
       isRemote: opts.isRemote,
       team: opts.team ?? null,
+      modelId,
       rig,
       x: opts.x,
       z: opts.z,
@@ -1146,6 +1170,7 @@ export class IronjawEngine {
         name: BOT_NAMES[(i - 1) % BOT_NAMES.length],
         loadout,
         paint,
+        modelId: BOT_VEHICLE_POOL[(i - 1) % BOT_VEHICLE_POOL.length],
         isBot: true,
         isRemote: false,
         x: slot.x,
@@ -1305,6 +1330,7 @@ export class IronjawEngine {
               ? getPaintById('crimson')
               : TANK_PAINTS[(b + 3) % TANK_PAINTS.length],
         team: botTeam,
+        modelId: BOT_VEHICLE_POOL[b % BOT_VEHICLE_POOL.length],
         isBot: true,
         isRemote: false,
         x: slot.x,
@@ -2303,6 +2329,7 @@ export class IronjawEngine {
       t.rig.barrelGroup.position.z = -t.recoilOffset;
       t.rig.spinWheels(fwdSpd * dt * 1.55);
       t.rig.updateTracks(fwdSpd * dt);
+      t.rig.updateIdle(this.elapsed);
 
       // Floating HP bar & callsign sprite (blue for teammates, red for enemies) + own-tank chevron + spawn shield
       const isSelf = t.id === this.selfId;
@@ -3009,6 +3036,7 @@ export class IronjawEngine {
     this.clearTanks();
     this.lobbyScene.dispose();
     this.avcTankGltf = null;
+    this.vehicleModels.clear();
     this.playerTankLoader.dispose();
     this.releaseDesertAssets();
     this.map.dispose();

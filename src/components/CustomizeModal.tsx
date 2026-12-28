@@ -25,6 +25,7 @@ import {
   type TankPaintId,
   type TankUpgrades,
 } from '../ironjaw/types';
+import { getVehicleEntry, getVehicleIdForLoadout } from '../assets/vehicleCatalogue';
 
 export type CustomizeTab = 'upgrade' | 'garage' | 'loadout';
 
@@ -362,6 +363,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                   {TANK_LOADOUTS.map((l) => {
                     const active = l.id === loadoutId;
                     const st = computeEffectiveStats(l, upgrades);
+                    const modelLabel = getVehicleEntry(getVehicleIdForLoadout(l.id))?.spec.displayName ?? l.name;
                     return (
                       <button
                         key={l.id}
@@ -382,8 +384,11 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                             style={{ backgroundColor: active ? activePaint.hullColor : l.hullColor }}
                           />
                         </div>
-                        <div className="text-[10px] font-semibold uppercase tracking-wide text-[#9cb0c4]">
-                          {l.role}
+                        <div className="flex items-center justify-between gap-1 text-[10px] font-semibold uppercase tracking-wide text-[#9cb0c4]">
+                          <span>{l.role}</span>
+                          <span className="rounded bg-[#0f1720] px-1.5 py-0.5 text-[9px] font-bold text-[#f5b82e]">
+                            {modelLabel}
+                          </span>
                         </div>
                         <div className="mt-2 grid grid-cols-3 gap-1 text-[11px] tabular-nums text-[#e2e8f0]">
                           <div>
@@ -403,6 +408,9 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                     );
                   })}
                 </div>
+                <p className="text-[11px] text-[#9cb0c4]">
+                  All 6 armored models (AVC Mk1, AVC Mk2, AV Mk1, AV Mk2, Tank Destroyer &amp; AA Mobile) are active in the lobby and battles.
+                </p>
               </div>
             </>
           )}

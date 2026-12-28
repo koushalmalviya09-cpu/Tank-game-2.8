@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { DesertAssetBundle } from '../assets/desertAssets';
+import {
+  getVehicleEntry,
+  getVehicleIdForLoadout,
+  type VehicleModelId,
+} from '../assets/vehicleCatalogue';
 import { getLoadout as sharedGetLoadout } from '../shared/tankStats';
 import { createTankRig, type TankRig } from './tank';
 import type { DesertTextures } from './textures';
@@ -31,7 +36,21 @@ interface ShowcaseSlot {
   baseYaw: number;
   turretBase: number;
   phaseOffset: number;
-  hasAvc: boolean;
+  attachedModelId: VehicleModelId | null;
+}
+
+interface TitleFlankProp {
+  modelId: VehicleModelId;
+  rig: TankRig;
+  x: number;
+  z: number;
+  yaw: number;
+  turretYaw: number;
+  phase: number;
+  hullHex: string;
+  camoHex: string;
+  turretHex: string;
+  attached: boolean;
 }
 
 interface SlotPlacement {
@@ -255,8 +274,10 @@ export class LobbyGarageScene {
   private hdriApplied = false;
   private defaultEnvTex: THREE.Texture;
 
+  private vehicleModels = new Map<VehicleModelId, GLTF>();
   private avcGltf: GLTF | null = null;
   private slots = new Map<string, ShowcaseSlot>();
+  private titleFlanks: TitleFlankProp[] = [];
   private viewportMode: 'title' | 'squad' = 'title';
   private matchMode: MatchMode = 'ffa';
   private aspect = 16 / 9;
@@ -327,6 +348,7 @@ export class LobbyGarageScene {
     const dust = this.buildSunlitDustMotes();
     this.dustPoints = dust.points;
     this.dustPositions = dust.positions;
+    this.buildTitleFlankShowcase();
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(g: T): T {
@@ -649,6 +671,117 @@ export class LobbyGarageScene {
     return { points, positions };
   }
 
+  private buildTitleFlankShowcase(): void {
+    // Flank the solo hero tank on the Title screen so players immediately see the new vehicles
+    const defs: Array<{
+      modelId: VehicleModelId;
+      x: number;
+      z: number;
+      yaw: number;
+      turretYaw: number;
+      hullHex: string;
+      camoHex: string;
+      turretHex: string;
+    }> = [
+      {
+        modelId: 'armored_vehicle_mk1',
+        x: -7.4,
+        z: -4.2,
+        yaw: 0.72,
+        turretYaw: -0.18,
+        hullHex: '#5a6b48',
+        camoHex: '#3f4c34',
+        turretHex: '#63754e',
+      },
+      {
+        modelId: 'armored_vehicle_mk2_mobile',
+        x: 7.4,
+        z: -4.2,
+        yaw: -0.58,
+        turretYaw: 0.16,
+        hullHex: '#525d6b',
+        camoHex: '#38404a',
+        turretHex: '#5b6775',
+      },
+      {
+        modelId: 'tank_destroyer',
+        x: -11.4,
+        z: -8.6,
+        yaw: 0.56,
+        turretYaw: 0.0,
+        hullHex: '#b88d5c',
+        camoHex: '#8d6840',
+        turretHex: '#c29968',
+      },
+      {
+        modelId: 'anti_aircraft_mobile',
+        x: 11.4,
+        z: -8.6,
+        yaw: -0.48,
+        turretYaw: 0.22,
+        hullHex: '#4f6d7a',
+        camoHex: '#364d57',
+        turretHex: '#5b7b8a',
+      },
+      {
+        modelId: 'avc_mk1',
+        x: 0.0,
+        z: -10.8,
+        yaw: 0.28,
+        turretYaw: -0.08,
+        hullHex: '#9e4f3f',
+        camoHex: '#73382d',
+        turretHex: '#ab5a48',
+      },
+    ];
+
+    defs.forEach((d, idx) => {
+      const rig = createTankRig(
+        d.hullHex,
+        d.camoHex,
+        d.turretHex,
+        this.textures.contactShadow,
+        this.shadowsEnabled,
+        this.textures.armorBump,
+        {
+          armorBump: this.textures.armorBump,
+          armorWearAlbedo: this.textures.armorWearAlbedo,
+          trackAlbedo: this.textures.trackAlbedo,
+          trackBump: this.textures.trackBump,
+        },
+      );
+      rig.labelSprite.visible = false;
+      rig.setSelfHighlight(false);
+      rig.root.position.set(d.x, 0, d.z);
+      rig.hull.rotation.y = d.yaw;
+      rig.turret.rotation.y = d.yaw + d.turretYaw;
+      rig.root.visible = this.viewportMode === 'title';
+      this.scene.add(rig.root);
+
+      this.titleFlanks.push({
+        modelId: d.modelId,
+        rig,
+        x: d.x,
+        z: d.z,
+        yaw: d.yaw,
+        turretYaw: d.turretYaw,
+        phase: idx * 1.45 + 0.6,
+        hullHex: d.hullHex,
+        camoHex: d.camoHex,
+        turretHex: d.turretHex,
+        attached: false,
+      });
+    });
+  }
+
+  private attachRigModel(rig: TankRig, modelId: VehicleModelId, castShadow: boolean): boolean {
+    const gltf = this.vehicleModels.get(modelId) ?? (modelId === 'avc_mk1' ? this.avcGltf : null);
+    const entry = getVehicleEntry(modelId);
+    if (!gltf || !entry) return false;
+    const res = rig.attachVehicleModel(gltf, entry.spec, !this.isSoftwareGl && castShadow);
+    return res.attached;
+  }
+
   /**
    * Upgrades the lobby vista seamlessly with the real high-resolution HDRI sky,
    * PBR ground textures, rusty metal steel plates, and real GLB desert props.
@@ -801,6 +934,9 @@ export class LobbyGarageScene {
     for (const slot of this.slots.values()) {
       slot.rig.setShadowEnabled(this.shadowsEnabled);
     }
+    for (const flank of this.titleFlanks) {
+      flank.rig.setShadowEnabled(this.shadowsEnabled);
+    }
     for (const m of this.glbInstancedMeshes) {
       m.castShadow = this.shadowsEnabled;
     }
@@ -809,10 +945,24 @@ export class LobbyGarageScene {
   setAvcModel(gltf: GLTF | null, castShadow: boolean): void {
     this.avcGltf = gltf;
     if (!gltf) return;
+    this.vehicleModels.set('avc_mk1', gltf);
+    this.setVehicleModels(this.vehicleModels, castShadow);
+  }
+
+  setVehicleModels(models: Map<VehicleModelId, GLTF>, castShadow: boolean): void {
+    this.vehicleModels = models;
+    const cast = !this.isSoftwareGl && castShadow;
     for (const slot of this.slots.values()) {
-      if (!slot.hasAvc) {
-        slot.rig.attachAvcModel(gltf, !this.isSoftwareGl && castShadow);
-        slot.hasAvc = true;
+      const targetModelId = getVehicleIdForLoadout(slot.loadoutId);
+      if (slot.attachedModelId !== targetModelId && this.vehicleModels.has(targetModelId)) {
+        if (this.attachRigModel(slot.rig, targetModelId, cast)) {
+          slot.attachedModelId = targetModelId;
+        }
+      }
+    }
+    for (const flank of this.titleFlanks) {
+      if (!flank.attached && this.vehicleModels.has(flank.modelId)) {
+        flank.attached = this.attachRigModel(flank.rig, flank.modelId, cast);
       }
     }
   }
@@ -852,6 +1002,7 @@ export class LobbyGarageScene {
       const ready = Boolean(m.ready);
       const team: TeamId | null = matchMode === 'team' ? (m.team ?? null) : null;
 
+      const targetModelId = getVehicleIdForLoadout(m.loadoutId);
       let slot = this.slots.get(m.id);
       if (!slot) {
         const rig = createTankRig(
@@ -870,10 +1021,9 @@ export class LobbyGarageScene {
         );
         rig.labelSprite.visible = false;
         rig.setSelfHighlight(false);
-        let hasAvc = false;
-        if (this.avcGltf) {
-          rig.attachAvcModel(this.avcGltf, this.shadowsEnabled);
-          hasAvc = true;
+        let attachedModelId: VehicleModelId | null = null;
+        if (this.attachRigModel(rig, targetModelId, this.shadowsEnabled)) {
+          attachedModelId = targetModelId;
         }
         const ringMat = new THREE.MeshBasicMaterial({
           color: 0xf5b82e,
@@ -904,14 +1054,21 @@ export class LobbyGarageScene {
           baseYaw: 0.45,
           turretBase: -0.1,
           phaseOffset: idx * 1.37,
-          hasAvc,
+          attachedModelId,
         };
         this.slots.set(m.id, slot);
       } else {
-        if (slot.hullColor.toLowerCase() !== hullHex.toLowerCase() || slot.loadoutId !== m.loadoutId) {
+        if (slot.loadoutId !== m.loadoutId) {
+          slot.loadoutId = m.loadoutId;
+          if (this.attachRigModel(slot.rig, targetModelId, this.shadowsEnabled)) {
+            slot.attachedModelId = targetModelId;
+          }
+        }
+        if (slot.hullColor.toLowerCase() !== hullHex.toLowerCase()) {
           slot.rig.setPalette(paint.hullColor, paint.camoAccent, paint.turretColor);
           slot.hullColor = hullHex;
-          slot.loadoutId = m.loadoutId;
+        } else {
+          slot.rig.setPalette(paint.hullColor, paint.camoAccent, paint.turretColor);
         }
         slot.team = team;
         slot.ready = ready;
@@ -958,20 +1115,33 @@ export class LobbyGarageScene {
       slot.rig.root.visible = visible;
       slot.ringMesh.visible = visible;
     });
+    for (const flank of this.titleFlanks) {
+      flank.rig.root.visible = mode === 'title';
+    }
   }
 
   update(dt: number, elapsed: number): void {
     const slotCount = this.viewportMode === 'squad' ? Math.max(1, this.slots.size) : 1;
     const portraitFactor = this.aspect < 1.0 ? Math.min(1.65, 1.0 / Math.max(0.55, this.aspect)) : 1.0;
 
-    // Gentle turret breathing aligned cleanly to each tank's hull yaw
+    // Gentle turret breathing + radar spin aligned cleanly to each tank's hull yaw
     for (const slot of this.slots.values()) {
       if (!slot.rig.root.visible) continue;
       const sway = Math.sin(elapsed * 0.42 + slot.phaseOffset) * 0.14;
       slot.rig.turret.rotation.y = slot.baseYaw + slot.turretBase + sway;
+      slot.rig.updateIdle(elapsed);
       if (this.viewportMode === 'squad' && slot.ready) {
         slot.ringMat.opacity = 0.72 + Math.sin(elapsed * 3.0 + slot.phaseOffset) * 0.2;
       }
+    }
+
+    for (const flank of this.titleFlanks) {
+      if (!flank.rig.root.visible) continue;
+      if (flank.modelId !== 'tank_destroyer') {
+        flank.rig.turret.rotation.y =
+          flank.yaw + flank.turretYaw + Math.sin(elapsed * 0.35 + flank.phase) * 0.12;
+      }
+      flank.rig.updateIdle(elapsed);
     }
 
     // Subtle sunlit desert dust drift
@@ -985,12 +1155,12 @@ export class LobbyGarageScene {
       attr.needsUpdate = true;
     }
 
-    // Cinematic camera framing for solo title, squad desktop landscape, and mobile portrait
+    // Cinematic camera framing for solo title (framing hero + flanking new tanks), squad landscape, and portrait
     const swayX = Math.sin(elapsed * 0.22) * (this.viewportMode === 'squad' ? 0.95 : 0.75);
     if (this.viewportMode === 'title') {
-      const dist = 10.6 * portraitFactor;
-      this.camDesired.set(3.4 * (this.aspect < 1 ? 0.52 : 1) + swayX, 3.6 + (portraitFactor - 1) * 1.25, dist);
-      this.camLook.set(0.15, 1.45, -0.35);
+      const dist = 12.8 * portraitFactor;
+      this.camDesired.set(2.4 * (this.aspect < 1 ? 0.42 : 1) + swayX, 4.1 + (portraitFactor - 1) * 1.4, dist);
+      this.camLook.set(0.0, 1.45, -2.0);
     } else {
       const spread = slotCount <= 1 ? 0 : slotCount <= 3 ? 3.8 : slotCount <= 5 ? 6.6 : 8.8;
       const baseZ = 10.8 + spread * 0.85;
@@ -1028,6 +1198,11 @@ export class LobbyGarageScene {
       slot.ringMat.dispose();
     }
     this.slots.clear();
+    for (const flank of this.titleFlanks) {
+      this.scene.remove(flank.rig.root);
+      flank.rig.dispose();
+    }
+    this.titleFlanks = [];
     if (this.glbPropsGroup) {
       this.scene.remove(this.glbPropsGroup);
       for (const m of this.glbInstancedMeshes) {

@@ -197,7 +197,10 @@ service cloud.firestore {
     // ─── /friendRequests/{reqId} ───────────────────────────────────────────────
     match /friendRequests/{reqId} {
       allow get: if isValidId(reqId) && isSignedIn()
-        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+        && (
+          (resource == null && request.auth.uid in reqId.split('__'))
+          || (resource != null && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+        );
       allow list: if isSignedIn()
         && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
       allow create: if isValidId(reqId) && isVerifiedUser()
@@ -234,7 +237,10 @@ service cloud.firestore {
     // ─── /teamInvites/{inviteId} ───────────────────────────────────────────────
     match /teamInvites/{inviteId} {
       allow get: if isValidId(inviteId) && isSignedIn()
-        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+        && (
+          (resource == null && isVerifiedUser() && request.auth.uid in inviteId.split('_'))
+          || (resource != null && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid))
+        );
       allow list: if isSignedIn()
         && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
       allow create: if isValidId(inviteId) && isVerifiedUser()

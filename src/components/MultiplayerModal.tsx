@@ -355,7 +355,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                   type="url"
                   value={draftServerUrl}
                   onChange={(e) => setDraftServerUrl(e.target.value)}
-                  placeholder="https://your-live-server.run.app"
+                  placeholder="https://tank-rush-1727.ai.studio"
                   className="flex-1 min-w-0 rounded-lg border border-[#e7e2d5]/20 bg-[#121619] px-3 py-2 text-xs text-[#f7f3ea] placeholder:text-[#6f6a60] focus:border-[#f59e0b] focus:outline-none"
                 />
                 <button
@@ -369,7 +369,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
               {serverError && <p className="text-[11px] text-red-300">{serverError}</p>}
               <p className="text-[11px] text-[#9c9586]">
                 {isPackaged
-                  ? 'Standalone APKs need a live hosted Tank Rush! server URL for online rooms with friends. Solo vs Bots works offline anytime.'
+                  ? 'Leave blank to use the default server (https://tank-rush-1727.ai.studio). Solo vs Bots works offline anytime.'
                   : 'Leave blank to use this site’s built-in multiplayer server.'}
               </p>
             </div>
@@ -385,7 +385,7 @@ export const MultiplayerModal: React.FC<MultiplayerModalProps> = ({
                 <input
                   id="ij-callsign"
                   type="text"
-                  maxLength={14}
+                  maxLength={24}
                   value={playerName}
                   onChange={(e) => onNameChange(e.target.value)}
                   placeholder="Ranger"

@@ -16,10 +16,12 @@ interface AuthModalProps {
   onEmailSignIn: (email: string, password: string) => Promise<void>;
   onEmailSignUp: (email: string, password: string, callsign: string) => Promise<void>;
   onPasswordReset: (email: string) => Promise<void>;
-  onGoogleSignIn: () => Promise<void>;
+  onGoogleSignIn: () => Promise<'redirect' | void>;
   onGuestSignIn: () => Promise<void>;
-  onLinkGoogle?: () => Promise<void>;
+  onLinkGoogle?: () => Promise<'redirect' | void>;
   onSignOut?: () => Promise<void>;
+  externalError?: AuthErrorState | null;
+  onClearExternalError?: () => void;
   onClose: () => void;
 }
 
@@ -49,6 +51,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onGuestSignIn,
   onLinkGoogle,
   onSignOut,
+  externalError = null,
+  onClearExternalError,
   onClose,
 }) => {
   const [mode, setMode] = useState<AuthMode>('signin');
@@ -62,12 +66,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   useEffect(() => {
     if (open) {
-      setError(null);
+      setError(externalError || null);
       setInfo(null);
       setPassword('');
       setCallsign(defaultCallsign || 'Ranger');
     }
-  }, [open, defaultCallsign]);
+  }, [open, defaultCallsign, externalError]);
 
   if (!open) return null;
 
@@ -98,13 +102,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleGoogle = async () => {
     if (busy) return;
     setError(null);
+    onClearExternalError?.();
     setInfo(null);
     setBusy(true);
     try {
-      await onGoogleSignIn();
+      const outcome = await onGoogleSignIn();
+      if (outcome === 'redirect') {
+        setInfo('Redirecting to Google Sign-In...');
+        return;
+      }
       onClose();
     } catch (err) {
-      setError(toErrorState(err, 'Google Sign-In failed. Please try again.'));
+      setError(toErrorState(err, 'Google Sign-In failed. Please try again or use Email / Guest sign-in.'));
     } finally {
       setBusy(false);
     }
@@ -113,6 +122,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleGuest = async () => {
     if (busy) return;
     setError(null);
+    onClearExternalError?.();
     setInfo(null);
     setBusy(true);
     try {
@@ -128,10 +138,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleLink = async () => {
     if (busy || !onLinkGoogle) return;
     setError(null);
+    onClearExternalError?.();
     setInfo(null);
     setBusy(true);
     try {
-      await onLinkGoogle();
+      const outcome = await onLinkGoogle();
+      if (outcome === 'redirect') {
+        setInfo('Redirecting to Google to link your account...');
+        return;
+      }
       onClose();
     } catch (err) {
       setError(toErrorState(err, 'Could not link Google account. Please try again.'));
@@ -143,6 +158,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleSignOutClick = async () => {
     if (busy || !onSignOut) return;
     setError(null);
+    onClearExternalError?.();
     setInfo(null);
     setBusy(true);
     try {
@@ -158,6 +174,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const switchMode = (next: AuthMode) => {
     setMode(next);
     setError(null);
+    onClearExternalError?.();
     setInfo(null);
   };
 

@@ -31,6 +31,7 @@ function round2(n: number): number {
 }
 
 const SERVER_URL_STORAGE_KEY = 'ironjaw_server_url';
+export const DEFAULT_LIVE_SERVER_URL = 'https://tank-rush-1727.ai.studio';
 
 export function isPackagedAppOrigin(): boolean {
   if (typeof window === 'undefined') return false;
@@ -76,7 +77,7 @@ export function getSavedServerUrl(): string {
 export function getDefaultServerUrl(): string {
   const envUrl = (import.meta.env?.VITE_SERVER_URL as string | undefined) || '';
   if (envUrl.trim()) return envUrl.trim();
-  if (isPackagedAppOrigin()) return '';
+  if (isPackagedAppOrigin()) return DEFAULT_LIVE_SERVER_URL;
   if (typeof window === 'undefined') return '';
   return `${window.location.protocol}//${window.location.host}`;
 }
@@ -88,6 +89,7 @@ export interface IronjawMultiplayerHandlers {
   onRoomState?: (room: RoomState) => void;
   onRoomError?: (message: string) => void;
   onRoomNotice?: (message: string) => void;
+  onKicked?: (message: string) => void;
   onCountdown?: (payload: {
     endsAt: number;
     seed: number;
@@ -403,6 +405,11 @@ export class IronjawMultiplayerClient {
         case 'room:notice':
           this.handlers.onRoomNotice?.(String(data.message || ''));
           break;
+        case 'room:kicked':
+          this.roomCode = null;
+          this.queue = [];
+          this.handlers.onKicked?.(String(data.message || 'Removed by the party leader.'));
+          break;
         case 'round:countdown':
           this.handlers.onCountdown?.(
             data as unknown as {
@@ -596,6 +603,18 @@ export class IronjawMultiplayerClient {
   balanceTeams(): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.roomCode) {
       this.ws.send(JSON.stringify({ type: 'room:balance' }));
+    }
+  }
+
+  setReady(ready: boolean): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.roomCode) {
+      this.ws.send(JSON.stringify({ type: 'room:ready', ready: Boolean(ready) }));
+    }
+  }
+
+  kickPlayer(targetId: string): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.roomCode && targetId) {
+      this.ws.send(JSON.stringify({ type: 'room:kick', targetId }));
     }
   }
 

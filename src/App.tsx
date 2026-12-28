@@ -30,14 +30,18 @@ import { InvitePopup } from './components/InvitePopup';
 import { IronjawLogo } from './components/IronjawLogo';
 import { MultiplayerModal } from './components/MultiplayerModal';
 import { NotificationsPopover } from './components/NotificationsPopover';
+import { ProfileModal } from './components/ProfileModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsModal } from './components/SettingsModal';
+import { SquadLobbyOverlay } from './components/SquadLobbyOverlay';
 import { TacticalMinimap } from './components/TacticalMinimap';
 import { TankTouchControls } from './components/TankTouchControls';
 import { VoiceTestModal } from './components/VoiceTestModal';
 import { auth } from './firebase/client';
 import {
   AuthSignInError,
+  completeGoogleRedirectIfPending,
+  deleteAccountDataAndUser,
   linkGuestWithGoogle,
   loadUserSettings,
   recordRecentPlayer,
@@ -55,6 +59,7 @@ import {
   signUpWithEmail,
   subscribeSocialState,
   touchLastActive,
+  updateDisplayName,
   updatePresence,
 } from './firebase/social';
 import { IronjawEngine } from './ironjaw/engine';
@@ -309,6 +314,7 @@ export default function App() {
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [customizeTab, setCustomizeTab] = useState<CustomizeTab>('upgrade');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [voiceTestOpen, setVoiceTestOpen] = useState(false);
   const [friendsCollapsed, setFriendsCollapsed] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -350,6 +356,7 @@ export default function App() {
   const [pendingTeamInviteUid, setPendingTeamInviteUid] = useState<string | null>(null);
   const [lobbyToast, setLobbyToast] = useState<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authRedirectError, setAuthRedirectError] = useState<{ code: string; message: string } | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -387,6 +394,17 @@ export default function App() {
   useEffect(() => {
     let authGen = 0;
     let disposed = false;
+    void completeGoogleRedirectIfPending().then(({ user: redirectUser, error: redirectErr }) => {
+      if (disposed) return;
+      if (redirectErr) {
+        setAuthRedirectError({ code: redirectErr.code || 'auth/unknown', message: redirectErr.message });
+        setAuthModalOpen(true);
+      } else if (redirectUser) {
+        setAuthRedirectError(null);
+        showLobbyToast('Signed in');
+      }
+    });
+
     const unsubAuth = onAuthStateChanged(auth, (user) => {
       const gen = ++authGen;
       if (socialUnsubRef.current) {
@@ -559,6 +577,43 @@ export default function App() {
     selfIdRef.current = selfId;
   }, [selfId]);
 
+  // Keep 3D desert garage showcase synced in real time with local tank or active squad
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const inSquadLobby = Boolean(room && room.phase === 'lobby');
+    engine.setLobbyViewportMode(inSquadLobby ? 'squad' : 'title');
+    if (inSquadLobby && room) {
+      engine.setLobbySquad(
+        room.players.map((p) => ({
+          id: p.id,
+          name: p.name,
+          loadoutId: p.loadoutId,
+          hullColor: p.hullColor,
+          team: p.team ?? null,
+          ready: Boolean(p.ready),
+          isSelf: p.id === selfId,
+        })),
+        room.mode,
+      );
+    } else {
+      const paint = getPaintById(paintId);
+      engine.setLobbySquad(
+        [
+          {
+            id: 'self',
+            name: playerName,
+            loadoutId,
+            hullColor: paint.hullColor,
+            ready: false,
+            isSelf: true,
+          },
+        ],
+        'ffa',
+      );
+    }
+  }, [room, selfId, playerName, loadoutId, paintId, phase]);
+
   // Lower sound effects while someone is talking in voice chat
   useEffect(() => {
     const someoneTalking =
@@ -589,6 +644,7 @@ export default function App() {
         setBoardOpen(false);
         setCustomizeOpen(false);
         setSettingsOpen(false);
+        setProfileOpen(false);
         setNotifOpen(false);
         if (!roomRef.current) setMpOpen(false);
       }
@@ -706,7 +762,7 @@ export default function App() {
         }
         if (effectiveRoom.phase === 'lobby') {
           clearCountdownTimer();
-          setMpOpen(true);
+          setMpOpen(false);
           setBoardOpen(false);
           engineRef.current?.setPhase('LOBBY');
         }
@@ -725,6 +781,24 @@ export default function App() {
         setRoomNotice(msg);
         if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
         noticeTimerRef.current = setTimeout(() => setRoomNotice(null), 4000);
+      },
+      onKicked: (msg) => {
+        voiceRef.current?.leave(true);
+        setVoicePeers([]);
+        setRoom(null);
+        roomRef.current = null;
+        lastRoomCodeRef.current = null;
+        lastSettingsVersionRef.current = -1;
+        optimisticMapRef.current = null;
+        prevRoomPlayerIdsRef.current = new Set();
+        setPendingTeamInviteUid(null);
+        setInvitedUids(new Set());
+        setMpOpen(false);
+        setMpError(null);
+        setRoomNotice(null);
+        setCountdownNum(null);
+        engineRef.current?.setPhase('TITLE');
+        showLobbyToast(msg || 'You were kicked from the squad.');
       },
       onCountdown: ({ endsAt, mapId: nextMapId }) => {
         setMpOpen(false);
@@ -922,6 +996,21 @@ export default function App() {
     engine.setShowFps(showFps);
     engine.applyLighting(lighting);
     engine.setMap(mapId);
+    engine.setLobbyViewportMode(roomRef.current?.phase === 'lobby' ? 'squad' : 'title');
+    if (roomRef.current?.phase === 'lobby') {
+      engine.setLobbySquad(
+        roomRef.current.players.map((p) => ({
+          id: p.id,
+          name: p.name,
+          loadoutId: p.loadoutId,
+          hullColor: p.hullColor,
+          team: p.team ?? null,
+          ready: Boolean(p.ready),
+          isSelf: p.id === selfIdRef.current,
+        })),
+        roomRef.current.mode,
+      );
+    }
     mp.connect();
 
     return () => {
@@ -1077,7 +1166,7 @@ export default function App() {
   const handleEmailSignUp = async (email: string, password: string, callsign: string) => {
     setSigningIn(true);
     const prevName = profileRef.current.playerName;
-    const safeCallsign = callsign.trim().slice(0, 14) || 'Ranger';
+    const safeCallsign = callsign.trim().slice(0, 24) || 'Ranger';
     setPlayerName(safeCallsign);
     profileRef.current = { ...profileRef.current, playerName: safeCallsign };
     engineRef.current?.setProfile(safeCallsign, loadoutId, paintId, upgradesRef.current);
@@ -1099,10 +1188,11 @@ export default function App() {
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (): Promise<'redirect' | void> => {
     setSigningIn(true);
     try {
-      await signInWithGoogle();
+      const res = await signInWithGoogle();
+      if (res === 'redirect') return 'redirect';
       showLobbyToast('Signed in');
     } finally {
       setSigningIn(false);
@@ -1119,10 +1209,11 @@ export default function App() {
     }
   };
 
-  const handleLinkGuestToGoogle = async () => {
+  const handleLinkGuestToGoogle = async (): Promise<'redirect' | void> => {
     setSigningIn(true);
     try {
       const linked = await linkGuestWithGoogle();
+      if (linked === 'redirect') return 'redirect';
       const refreshed = auth.currentUser || linked;
       try {
         await refreshed.getIdToken(true);
@@ -1162,16 +1253,93 @@ export default function App() {
     }
   };
 
+  const clearLocalSessionState = (clearStoredIdentity = false) => {
+    voiceRef.current?.leave(true);
+    setVoicePeers([]);
+    if (roomRef.current) {
+      mpRef.current?.leaveRoom();
+    }
+    setRoom(null);
+    roomRef.current = null;
+    lastRoomCodeRef.current = null;
+    lastSettingsVersionRef.current = -1;
+    optimisticMapRef.current = null;
+    prevRoomPlayerIdsRef.current = new Set();
+    setPendingTeamInviteUid(null);
+    setInvitedUids(new Set());
+    setFriends([]);
+    setFbRecentPlayers([]);
+    setInvites([]);
+    setDismissedInviteIds(new Set());
+    setOutgoingFriendUids(new Set());
+    setMpOpen(false);
+    setNotifOpen(false);
+    setBoardOpen(false);
+    setCustomizeOpen(false);
+    setProfileOpen(false);
+    setSettingsOpen(false);
+    setRoomNotice(null);
+    setMpError(null);
+    setCountdownNum(null);
+    profileReadyUidRef.current = null;
+    if (phase === 'LOBBY') {
+      engineRef.current?.setPhase('TITLE');
+    }
+    if (clearStoredIdentity) {
+      try {
+        localStorage.removeItem('ironjaw_name');
+        localStorage.removeItem('ironjaw_recent');
+        localStorage.removeItem('ironjaw_upgrades');
+      } catch {
+        // ignore
+      }
+      setLocalRecentPlayers([]);
+      setPlayerName('Ranger');
+      profileRef.current = { ...profileRef.current, playerName: 'Ranger' };
+      engineRef.current?.setProfile('Ranger', loadoutId, paintId, { ...DEFAULT_UPGRADES });
+    }
+  };
+
+  const handleUpdateDisplayName = async (nextName: string) => {
+    const clean = nextName.trim().slice(0, 24);
+    if (!clean) throw new AuthSignInError('invalid-name', 'Display name must be 1 to 24 characters.');
+    if (authUser) {
+      await updateDisplayName(authUser, clean);
+    }
+    setPlayerName(clean);
+    profileRef.current = { ...profileRef.current, playerName: clean };
+    try {
+      localStorage.setItem('ironjaw_name', clean);
+    } catch {
+      // ignore
+    }
+    const paint = getPaintById(paintId);
+    engineRef.current?.setProfile(clean, loadoutId, paintId, upgrades);
+    mpRef.current?.updateProfile(clean, loadoutId, paint.hullColor, upgrades);
+  };
+
   const handleSignOut = async () => {
     try {
       await signOutUser(authUser?.uid);
-      profileReadyUidRef.current = null;
+      clearLocalSessionState(false);
       showLobbyToast('Signed out');
     } catch (err) {
       const code = err instanceof AuthSignInError ? err.code : 'auth/unknown';
       showLobbyToast(`Sign out failed (${code})`);
       throw err;
     }
+  };
+
+  const handleDeleteAccount = async () => {
+    const u = authUserRef.current;
+    if (!u) return;
+    if (roomRef.current) {
+      voiceRef.current?.leave(true);
+      mpRef.current?.leaveRoom();
+    }
+    await deleteAccountDataAndUser(u);
+    clearLocalSessionState(true);
+    showLobbyToast('Account deleted');
   };
 
   const handleInviteFriend = (friend: FriendProfile) => {
@@ -1459,8 +1627,8 @@ export default function App() {
         />
       )}
 
-      {/* TITLE / LOBBY OVERLAY */}
-      {phase === 'TITLE' && !mpOpen && !customizeOpen && (
+      {/* TITLE OVERLAY (no active squad room) */}
+      {phase === 'TITLE' && !room && !mpOpen && !customizeOpen && (
         <div className="pointer-events-none fixed inset-0 z-20 flex flex-col overflow-hidden pl-[max(0.625rem,env(safe-area-inset-left))] pr-[max(0.625rem,env(safe-area-inset-right))] pt-[max(0.4rem,env(safe-area-inset-top))] pb-[max(0.4rem,env(safe-area-inset-bottom))] gap-1.5 [@media(min-height:481px)]:gap-2">
           {/* Top Bar */}
           <div className="shrink-0 flex items-center justify-between gap-2">
@@ -1473,26 +1641,33 @@ export default function App() {
                 </div>
               ) : authUser ? (
                 <div className="flex items-center gap-1.5 rounded-lg border border-[#425466] bg-[#18212a]/92 px-2 py-1 [@media(min-height:481px)]:py-1.5 shadow-lg min-w-0">
-                  {authUser.photoURL ? (
-                    <img
-                      src={authUser.photoURL}
-                      alt={playerName}
-                      referrerPolicy="no-referrer"
-                      className="h-6 w-6 [@media(min-height:481px)]:h-7 [@media(min-height:481px)]:w-7 rounded border border-[#f5b82e]/70 object-cover shrink-0"
-                    />
-                  ) : (
-                    <div className="flex h-6 w-6 [@media(min-height:481px)]:h-7 [@media(min-height:481px)]:w-7 items-center justify-center rounded border border-[#f5b82e]/70 bg-[#2a3947] text-[10px] font-black text-[#f5b82e] shrink-0">
-                      {(playerName || 'C').slice(0, 2).toUpperCase()}
+                  <button
+                    type="button"
+                    onClick={() => setProfileOpen(true)}
+                    title="Open profile"
+                    className="flex items-center gap-1.5 min-w-0 text-left hover:opacity-90 cursor-pointer"
+                  >
+                    {authUser.photoURL ? (
+                      <img
+                        src={authUser.photoURL}
+                        alt={playerName}
+                        referrerPolicy="no-referrer"
+                        className="h-6 w-6 [@media(min-height:481px)]:h-7 [@media(min-height:481px)]:w-7 rounded border border-[#f5b82e]/70 object-cover shrink-0"
+                      />
+                    ) : (
+                      <div className="flex h-6 w-6 [@media(min-height:481px)]:h-7 [@media(min-height:481px)]:w-7 items-center justify-center rounded border border-[#f5b82e]/70 bg-[#2a3947] text-[10px] font-black text-[#f5b82e] shrink-0">
+                        {(playerName || 'C').slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 leading-tight pr-0.5 hidden sm:block">
+                      <div className="max-w-[116px] truncate text-xs font-extrabold text-white">
+                        {playerName || authUser.displayName || 'Commander'}
+                      </div>
+                      <div className={`text-[9px] font-bold uppercase tracking-wider ${authUser.isAnonymous ? 'text-amber-300' : 'text-emerald-400'}`}>
+                        {authUser.isAnonymous ? 'Guest' : 'Profile'}
+                      </div>
                     </div>
-                  )}
-                  <div className="min-w-0 leading-tight pr-0.5 hidden sm:block">
-                    <div className="max-w-[96px] truncate text-xs font-extrabold text-white">
-                      {playerName || authUser.displayName || 'Commander'}
-                    </div>
-                    <div className={`text-[9px] font-bold uppercase tracking-wider ${authUser.isAnonymous ? 'text-amber-300' : 'text-emerald-400'}`}>
-                      {authUser.isAnonymous ? 'Guest' : 'Signed In'}
-                    </div>
-                  </div>
+                  </button>
                   {authUser.isAnonymous && (
                     <button
                       type="button"
@@ -1505,8 +1680,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => void handleSignOut().catch(() => {})}
-                    title="Sign out"
-                    aria-label="Sign out"
+                    title="Log out"
+                    aria-label="Log out"
                     className="rounded p-1 text-[#9fb0c2] hover:bg-white/10 hover:text-white cursor-pointer shrink-0"
                   >
                     <LogOut className="h-3.5 w-3.5" />
@@ -1767,6 +1942,116 @@ export default function App() {
         </div>
       )}
 
+      {/* 3D SQUAD LOBBY OVERLAY (desert garage multi-tank showcase) */}
+      {(phase === 'TITLE' || phase === 'LOBBY') && room && room.phase === 'lobby' && !customizeOpen && !mpOpen && (
+        <SquadLobbyOverlay
+          room={room}
+          selfId={selfId}
+          paintId={paintId}
+          loadoutId={loadoutId}
+          voiceStatus={voiceStatus}
+          voicePeers={voicePeers}
+          notice={roomNotice}
+          error={mpError}
+          onCopyCode={(code) => {
+            navigator.clipboard?.writeText(code).catch(() => {});
+            showLobbyToast(`Copied code ${code}`);
+          }}
+          onToggleReady={(nextReady) => {
+            mpRef.current?.setReady(nextReady);
+          }}
+          onKickPlayer={(targetId) => {
+            mpRef.current?.kickPlayer(targetId);
+          }}
+          onSwitchTeam={(team) => {
+            mpRef.current?.switchTeam(team);
+          }}
+          onBalanceTeams={() => {
+            mpRef.current?.balanceTeams();
+          }}
+          onUpdateSettings={(settings) => {
+            if (settings.mapId) {
+              setMapId(settings.mapId);
+              mapIdRef.current = settings.mapId;
+              optimisticMapRef.current = { roomCode: roomRef.current?.code ?? null, mapId: settings.mapId, until: Date.now() + 1800 };
+              try {
+                localStorage.setItem('ironjaw_map', settings.mapId);
+              } catch {
+                // ignore
+              }
+              engineRef.current?.setMap(settings.mapId);
+            }
+            if (settings.teamSize) {
+              handleTeamSizeChange(settings.teamSize);
+            }
+            setRoom((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    ...(settings.mapId ? { mapId: settings.mapId } : {}),
+                    ...(settings.mode ? { mode: settings.mode } : {}),
+                    ...(settings.teamSize ? { teamSize: settings.teamSize } : {}),
+                    ...(settings.fillBots !== undefined ? { fillBots: settings.fillBots } : {}),
+                    ...(settings.targetKills !== undefined ? { targetKills: settings.targetKills } : {}),
+                  }
+                : prev,
+            );
+            if (roomRef.current) {
+              roomRef.current = {
+                ...roomRef.current,
+                ...(settings.mapId ? { mapId: settings.mapId } : {}),
+                ...(settings.mode ? { mode: settings.mode } : {}),
+                ...(settings.teamSize ? { teamSize: settings.teamSize } : {}),
+                ...(settings.fillBots !== undefined ? { fillBots: settings.fillBots } : {}),
+                ...(settings.targetKills !== undefined ? { targetKills: settings.targetKills } : {}),
+              };
+            }
+            mpRef.current?.updateSettings(settings);
+          }}
+          onPaintChange={handlePaintChange}
+          onOpenCustomize={() => {
+            setCustomizeTab('garage');
+            setCustomizeOpen(true);
+          }}
+          onVoiceJoin={(channel) => {
+            voiceRef.current?.unlockPlayback();
+            void voiceRef.current?.join(channel);
+          }}
+          onVoiceLeave={() => {
+            voiceRef.current?.leave(true);
+          }}
+          onVoiceToggleMute={() => {
+            voiceRef.current?.unlockPlayback();
+            voiceRef.current?.toggleMute();
+          }}
+          onVoiceChannelChange={(channel) => {
+            voiceRef.current?.setChannel(channel);
+          }}
+          onOpenVoiceTest={() => setVoiceTestOpen(true)}
+          onStartMatch={() => {
+            requestAndroidFullscreen();
+            mpRef.current?.startMatch();
+          }}
+          onLeaveRoom={() => {
+            voiceRef.current?.leave(true);
+            setVoicePeers([]);
+            mpRef.current?.leaveRoom();
+            setRoom(null);
+            roomRef.current = null;
+            lastRoomCodeRef.current = null;
+            lastSettingsVersionRef.current = -1;
+            optimisticMapRef.current = null;
+            prevRoomPlayerIdsRef.current = new Set();
+            setPendingTeamInviteUid(null);
+            setInvitedUids(new Set());
+            setMpError(null);
+            setRoomNotice(null);
+            setCountdownNum(null);
+            engineRef.current?.setPhase('TITLE');
+          }}
+        />
+      )}
+
       {/* Subtle Toast (visible across lobby & modals) */}
       {lobbyToast && (
         <div className="pointer-events-none fixed left-1/2 top-[max(3rem,calc(env(safe-area-inset-top)+2.75rem))] z-[60] -translate-x-1/2 max-w-[90vw] rounded-lg border border-[#f5b82e]/70 bg-[#151e27] px-3.5 py-1.5 text-center text-xs font-extrabold text-[#f5b82e] shadow-xl">
@@ -1774,11 +2059,26 @@ export default function App() {
         </div>
       )}
 
+      {/* Player Profile Modal (UID + edit display name + sign-in method + Log Out + Delete Account) */}
+      <ProfileModal
+        open={profileOpen}
+        user={authUser}
+        displayName={playerName}
+        onUpdateDisplayName={handleUpdateDisplayName}
+        onLinkGoogle={() => setAuthModalOpen(true)}
+        onSignOut={handleSignOut}
+        onDeleteAccount={handleDeleteAccount}
+        onReauthenticate={() => setAuthModalOpen(true)}
+        onClose={() => setProfileOpen(false)}
+      />
+
       {/* Sign In / Create Account Modal (works inside Android APK & web) */}
       <AuthModal
         open={authModalOpen}
         defaultCallsign={playerName}
         isGuest={Boolean(authUser?.isAnonymous)}
+        externalError={authRedirectError}
+        onClearExternalError={() => setAuthRedirectError(null)}
         onEmailSignIn={handleEmailSignIn}
         onEmailSignUp={handleEmailSignUp}
         onPasswordReset={sendPasswordReset}
@@ -1786,7 +2086,10 @@ export default function App() {
         onGuestSignIn={handleGuestSignIn}
         onLinkGoogle={handleLinkGuestToGoogle}
         onSignOut={handleSignOut}
-        onClose={() => setAuthModalOpen(false)}
+        onClose={() => {
+          setAuthRedirectError(null);
+          setAuthModalOpen(false);
+        }}
       />
 
       {/* Notification Bell Popover */}
@@ -2383,7 +2686,7 @@ export default function App() {
                       type="button"
                       onClick={() => {
                         mpRef.current?.returnToLobby();
-                        setMpOpen(true);
+                        setMpOpen(false);
                       }}
                       className="flex items-center gap-2 px-6 py-2.5 rounded-lg bg-[#f59e0b] text-[#14181a] font-display text-lg font-extrabold uppercase tracking-wider hover:bg-[#fbbf24] cursor-pointer"
                     >

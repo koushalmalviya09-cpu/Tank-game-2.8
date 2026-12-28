@@ -342,7 +342,7 @@ export const CustomizeModal: React.FC<CustomizeModalProps> = ({
                 <input
                   id="tr-customize-name"
                   type="text"
-                  maxLength={14}
+                  maxLength={24}
                   value={playerName}
                   onChange={(e) => onNameChange(e.target.value)}
                   placeholder="Ranger"

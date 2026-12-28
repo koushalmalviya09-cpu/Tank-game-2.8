@@ -1,18 +1,23 @@
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
+  getRedirectResult,
   GoogleAuthProvider,
   linkWithCredential,
   linkWithPopup,
+  linkWithRedirect,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInAnonymously,
   signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
 } from 'firebase/auth';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { isPackagedAppOrigin } from '../ironjaw/multiplayer';
 import {
   collection,
@@ -70,7 +75,7 @@ const VALID_PAINTS: TankPaintId[] = [
 ];
 
 function cleanName(raw: string | null | undefined, fallback = 'Commander'): string {
-  const cleaned = (raw || '').replace(/[^\p{L}\p{N} @._\-]/gu, '').trim().slice(0, 24);
+  const cleaned = (raw || '').replace(/[^\p{L}\p{N} @._\-']/gu, '').trim().slice(0, 24);
   return cleaned || fallback;
 }
 
@@ -176,8 +181,17 @@ export function formatAuthError(error: unknown): { code: string; message: string
     case 'auth/popup-blocked':
       return {
         code,
-        message: 'Sign-in pop-up was blocked by the browser. Allow pop-ups for this site and try again.',
+        message: 'Sign-in pop-up was blocked by the browser. Redirecting or allow pop-ups and try again.',
       };
+    case 'auth/operation-not-supported-in-this-environment':
+      return {
+        code,
+        message: 'Pop-up sign-in is not supported in this browser environment. Try again or use Email / Guest sign-in.',
+      };
+    case 'auth/redirect-cancelled-by-user':
+      return { code, message: 'Google sign-in redirect was cancelled.' };
+    case 'auth/redirect-operation-pending':
+      return { code, message: 'Another sign-in redirect is already in progress. Please wait and try again.' };
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
       return { code, message: 'Sign-in cancelled.' };
@@ -209,17 +223,17 @@ export function formatAuthError(error: unknown): { code: string; message: string
         message: 'Guest/anonymous sign-in is disabled in Firebase Console. Enable Anonymous under Authentication → Sign-in method.',
       };
     default: {
-      const raw = error instanceof Error ? error.message : '';
+      const raw = error instanceof Error ? error.message.trim() : String(error || '').trim();
       if (raw && raw.includes('requested action is invalid')) {
         return {
           code,
           message:
-            'Google pop-up cannot complete inside the Android APK. Use Email & Password above to sign in or create your account.',
+            'Google pop-up cannot complete inside the Android APK. Use Email & Password or Guest sign-in if native Google Sign-In is unavailable.',
         };
       }
       return {
         code,
-        message: raw && raw.length <= 140 ? raw : 'Sign-in failed. Please try again.',
+        message: raw && raw.length <= 180 ? raw : 'Sign-in failed. Please try again or use Email / Guest sign-in.',
       };
     }
   }
@@ -269,24 +283,86 @@ export function hasNativeGoogleSignIn(): boolean {
   return hasHeader && typeof cap.nativePromise === 'function';
 }
 
+export function getGoogleWebClientId(): string {
+  const envClientId = (import.meta.env?.VITE_GOOGLE_WEB_CLIENT_ID as string | undefined) || '';
+  if (envClientId.trim()) return envClientId.trim();
+  const cfgClientId =
+    typeof (firebaseConfig as { oAuthClientId?: unknown }).oAuthClientId === 'string'
+      ? String((firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '').trim()
+      : '';
+  return cfgClientId;
+}
+
+function shouldFallbackToRedirect(code: string): boolean {
+  return (
+    code === 'auth/popup-blocked'
+    || code === 'auth/operation-not-supported-in-this-environment'
+  );
+}
+
 async function callNativeGoogleSignIn(): Promise<NativeGoogleSignInResult> {
   const cap = getCapacitorGlobal();
   const plugin = cap?.Plugins?.FirebaseAuthentication;
-  if (plugin && typeof plugin.signInWithGoogle === 'function') {
-    return plugin.signInWithGoogle({});
+  const serverClientId = getGoogleWebClientId();
+  const options: Record<string, unknown> = serverClientId
+    ? { serverClientId }
+    : {};
+
+  if (!serverClientId) {
+    console.warn('[Native Google Sign-In] Missing Web client ID (serverClientId).');
   }
-  if (cap && typeof cap.nativePromise === 'function') {
-    return cap.nativePromise<NativeGoogleSignInResult>(
-      'FirebaseAuthentication',
-      'signInWithGoogle',
-      {},
+
+  const invoke = (opts: Record<string, unknown>) => {
+    if (plugin && typeof plugin.signInWithGoogle === 'function') {
+      return plugin.signInWithGoogle(opts);
+    }
+    if (cap && typeof cap.nativePromise === 'function') {
+      return cap.nativePromise<NativeGoogleSignInResult>(
+        'FirebaseAuthentication',
+        'signInWithGoogle',
+        opts,
+      );
+    }
+    throw new AuthSignInError(
+      'app/native-google-unsupported',
+      'Native Google Sign-In is not bundled in this APK build yet. Use Email & Password or Guest sign-in.',
+      true,
     );
+  };
+
+  try {
+    return await invoke(options);
+  } catch (error) {
+    const objCode =
+      error && typeof error === 'object' && 'code' in error && (typeof (error as { code: unknown }).code === 'string' || typeof (error as { code: unknown }).code === 'number')
+        ? String((error as { code: string | number }).code)
+        : '';
+    const msg = error instanceof Error ? error.message : String(error || '');
+    console.error('[Native Google Sign-In Error]', {
+      code: objCode || 'native/unknown',
+      message: msg || '(empty message)',
+      hasServerClientId: Boolean(serverClientId),
+    });
+    // Retry once without Credential Manager if the device reports missing Credential Manager provider
+    const lower = `${objCode} ${msg}`.toLowerCase();
+    if (lower.includes('no provider dependencies') || lower.includes('credentialmanager')) {
+      try {
+        return await invoke({ ...options, useCredentialManager: false });
+      } catch (retryError) {
+        const retryCode =
+          retryError && typeof retryError === 'object' && 'code' in retryError
+            ? String((retryError as { code?: unknown }).code ?? '')
+            : '';
+        const retryMsg = retryError instanceof Error ? retryError.message : String(retryError || '');
+        console.error('[Native Google Sign-In Retry Error]', {
+          code: retryCode || 'native/unknown',
+          message: retryMsg || '(empty message)',
+        });
+        throw retryError;
+      }
+    }
+    throw error;
   }
-  throw new AuthSignInError(
-    'app/native-google-unsupported',
-    'Native Google Sign-In is not bundled in this APK build yet. Use Email & Password above.',
-    true,
-  );
 }
 
 async function callNativeSignOut(): Promise<void> {
@@ -314,10 +390,10 @@ function mapNativeGoogleError(error: unknown): AuthSignInError {
     error && typeof error === 'object' && 'code' in error && (typeof (error as { code: unknown }).code === 'string' || typeof (error as { code: unknown }).code === 'number')
       ? String((error as { code: string | number }).code)
       : '';
-  const raw = error instanceof Error ? error.message : String(error || '');
+  const raw = error instanceof Error ? error.message.trim() : String(error || '').trim();
   const lower = `${objCode} ${raw}`.toLowerCase();
   if (lower.includes('cancel') || lower.includes('dismiss') || lower.includes('12501')) {
-    return new AuthSignInError('auth/popup-closed-by-user (12501)', 'Sign-in cancelled.');
+    return new AuthSignInError(objCode ? `native/${objCode}` : 'auth/popup-closed-by-user (12501)', 'Sign-in cancelled.');
   }
   if (lower.includes('12500')) {
     return new AuthSignInError(
@@ -329,18 +405,25 @@ function mapNativeGoogleError(error: unknown): AuthSignInError {
     const tag = lower.includes('28444') ? '28444' : '10';
     return new AuthSignInError(
       `auth/developer-error (${tag})`,
-      'Google Sign-In SHA-1 mismatch. Register this APK’s SHA-1 fingerprint in Firebase Console and update google-services.json.',
+      'Google Sign-In SHA-1 or Web client ID mismatch. Register this APK’s SHA-1 fingerprint in Firebase Console and verify google-services.json.',
     );
   }
   if (lower.includes('no credential')) {
     return new AuthSignInError(
-      'auth/no-credential',
-      'No Google account available on this device. Add one in Android Settings or sign in with Email.',
+      objCode ? `native/${objCode}` : 'auth/no-credential',
+      'No Google account available on this device. Add one in Android Settings or sign in with Email / Guest.',
+    );
+  }
+  if (lower.includes('no provider dependencies')) {
+    return new AuthSignInError(
+      objCode ? `native/${objCode}` : 'native/no-credential-provider',
+      'Google Credential Manager is unavailable on this device. Update Google Play Services or use Email / Guest sign-in.',
     );
   }
   const { code, message } = formatAuthError(error);
   const finalCode = code === 'auth/unknown' && objCode ? `native/${objCode}` : code;
-  return new AuthSignInError(finalCode, message);
+  const finalMessage = message || raw || 'Native Google Sign-In failed. Use Email or Guest sign-in.';
+  return new AuthSignInError(finalCode, finalMessage);
 }
 
 export async function signInAsGuest(): Promise<User> {
@@ -353,7 +436,30 @@ export async function signInAsGuest(): Promise<User> {
   }
 }
 
-export async function signInWithGoogle(): Promise<User> {
+export async function completeGoogleRedirectIfPending(): Promise<{
+  user: User | null;
+  error: AuthSignInError | null;
+}> {
+  if (isPackagedAppOrigin()) {
+    return { user: null, error: null };
+  }
+  try {
+    const result = await getRedirectResult(auth);
+    return { user: result?.user ?? null, error: null };
+  } catch (error) {
+    const { code, message } = formatAuthError(error);
+    console.error('[Web Google Redirect Error]', { code, message });
+    return {
+      user: null,
+      error: new AuthSignInError(
+        code,
+        message || 'Google Sign-In redirect failed. You can sign in with Email or Guest instead.',
+      ),
+    };
+  }
+}
+
+export async function signInWithGoogle(): Promise<User | 'redirect'> {
   if (isPackagedAppOrigin()) {
     if (!hasNativeGoogleSignIn()) {
       throw new AuthSignInError(
@@ -366,9 +472,13 @@ export async function signInWithGoogle(): Promise<User> {
       const result = await callNativeGoogleSignIn();
       const idToken = result?.credential?.idToken || result?.idToken || '';
       if (!idToken) {
+        console.error('[Native Google Sign-In Error]', {
+          code: 'auth/missing-id-token',
+          message: 'Native signInWithGoogle succeeded without returning an idToken. Verify serverClientId (client_type 3 Web client ID).',
+        });
         throw new AuthSignInError(
           'auth/missing-id-token',
-          'Google Sign-In did not return a valid token. Check google-services.json and SHA-1 in Firebase Console.',
+          'Google Sign-In did not return a valid token. Check google-services.json (Web client ID) and SHA-1 in Firebase Console.',
         );
       }
       const cred = await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
@@ -382,11 +492,26 @@ export async function signInWithGoogle(): Promise<User> {
     return cred.user;
   } catch (error) {
     const { code, message } = formatAuthError(error);
+    if (shouldFallbackToRedirect(code)) {
+      console.warn(`[Web Google Sign-In] Popup failed (${code}); falling back to signInWithRedirect.`);
+      try {
+        await signInWithRedirect(auth, googleProvider);
+        return 'redirect';
+      } catch (redirectError) {
+        const r = formatAuthError(redirectError);
+        console.error('[Web Google Redirect Fallback Error]', { code: r.code, message: r.message });
+        throw new AuthSignInError(
+          r.code,
+          r.message || 'Google Sign-In redirect failed. You can use Email or Guest sign-in instead.',
+        );
+      }
+    }
+    console.error('[Web Google Sign-In Error]', { code, message });
     throw new AuthSignInError(code, message);
   }
 }
 
-export async function linkGuestWithGoogle(): Promise<User> {
+export async function linkGuestWithGoogle(): Promise<User | 'redirect'> {
   const current = auth.currentUser;
   if (!current) {
     throw new AuthSignInError('auth/user-not-found', 'No signed-in guest account to link.');
@@ -406,9 +531,13 @@ export async function linkGuestWithGoogle(): Promise<User> {
       const result = await callNativeGoogleSignIn();
       const idToken = result?.credential?.idToken || result?.idToken || '';
       if (!idToken) {
+        console.error('[Native Google Link Error]', {
+          code: 'auth/missing-id-token',
+          message: 'Native signInWithGoogle succeeded without returning an idToken during guest link.',
+        });
         throw new AuthSignInError(
           'auth/missing-id-token',
-          'Google Sign-In did not return a valid token. Check google-services.json and SHA-1 in Firebase Console.',
+          'Google Sign-In did not return a valid token. Check google-services.json (Web client ID) and SHA-1 in Firebase Console.',
         );
       }
       const linked = await linkWithCredential(current, GoogleAuthProvider.credential(idToken));
@@ -422,6 +551,21 @@ export async function linkGuestWithGoogle(): Promise<User> {
     return linked.user;
   } catch (error) {
     const { code, message } = formatAuthError(error);
+    if (shouldFallbackToRedirect(code)) {
+      console.warn(`[Web Google Link] Popup failed (${code}); falling back to linkWithRedirect.`);
+      try {
+        await linkWithRedirect(current, googleProvider);
+        return 'redirect';
+      } catch (redirectError) {
+        const r = formatAuthError(redirectError);
+        console.error('[Web Google Link Redirect Error]', { code: r.code, message: r.message });
+        throw new AuthSignInError(
+          r.code,
+          r.message || 'Google account link redirect failed. Try again or use Email sign-in.',
+        );
+      }
+    }
+    console.error('[Web Google Link Error]', { code, message });
     throw new AuthSignInError(code, message);
   }
 }
@@ -508,6 +652,203 @@ export async function signOutUser(uid?: string): Promise<void> {
     const { code, message } = formatAuthError(error);
     throw new AuthSignInError(code, message);
   }
+}
+
+export type SignInMethodLabel = 'email' | 'google' | 'guest';
+
+export function getSignInMethodLabel(user: User | null): SignInMethodLabel | null {
+  if (!user) return null;
+  if (user.isAnonymous) return 'guest';
+  const providers = Array.isArray(user.providerData) ? user.providerData : [];
+  if (providers.some((p) => p?.providerId === 'google.com')) return 'google';
+  if (providers.some((p) => p?.providerId === 'password')) return 'email';
+  return 'email';
+}
+
+export async function updateDisplayName(
+  user: User,
+  rawName: string,
+): Promise<{ displayName: string; callsign: string }> {
+  const trimmed = rawName.trim();
+  if (trimmed.length < 1 || trimmed.length > 24) {
+    throw new AuthSignInError('profile/invalid-name', 'Display name must be between 1 and 24 characters.');
+  }
+  const safeDisplayName = cleanName(trimmed, '');
+  if (!safeDisplayName) {
+    throw new AuthSignInError('profile/invalid-name', 'Display name contains no valid letters or numbers.');
+  }
+  const safeCallsign = cleanCallsign(safeDisplayName);
+  const uid = user.uid;
+
+  const isNotFound = (err: unknown) => {
+    const code = (err as { code?: string })?.code || '';
+    return code === 'not-found' || code === 'firestore/not-found';
+  };
+
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      displayName: safeDisplayName,
+      callsign: safeCallsign,
+      updatedAt: serverTimestamp(),
+      lastActive: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isNotFound(error)) {
+      await setDoc(doc(db, 'users', uid), {
+        uid,
+        displayName: safeDisplayName,
+        callsign: safeCallsign,
+        invitePopupsEnabled: true,
+        loadoutId: 'sandstorm',
+        paintId: 'sand',
+        upgrades: { ...DEFAULT_UPGRADES },
+        updatedAt: serverTimestamp(),
+        lastActive: serverTimestamp(),
+      });
+    } else if (user.isAnonymous && isPermissionDenied(error)) {
+      console.warn(`Guest display name update blocked by Firestore rules for users/${uid}.`);
+    } else {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+      throw error;
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, 'playerProfiles', uid), {
+      displayName: safeDisplayName,
+      displayNameLower: safeDisplayName.toLowerCase(),
+      lastSeen: serverTimestamp(),
+      lastActive: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isNotFound(error)) {
+      await setDoc(doc(db, 'playerProfiles', uid), {
+        uid,
+        displayName: safeDisplayName,
+        displayNameLower: safeDisplayName.toLowerCase(),
+        photoURL: cleanPhoto(user.photoURL),
+        loadoutId: 'sandstorm',
+        hullColor: getPaintById('sand').hullColor,
+        upgrades: { ...DEFAULT_UPGRADES },
+        online: true,
+        searchable: !user.isAnonymous,
+        currentRoomCode: '',
+        lastSeen: serverTimestamp(),
+        lastActive: serverTimestamp(),
+      });
+    } else if (user.isAnonymous && isPermissionDenied(error)) {
+      console.warn(`Guest display name update blocked by Firestore rules for playerProfiles/${uid}.`);
+    } else {
+      handleFirestoreError(error, OperationType.UPDATE, `playerProfiles/${uid}`);
+      throw error;
+    }
+  }
+
+  try {
+    await updateProfile(user, { displayName: safeDisplayName });
+  } catch {
+    // Non-fatal; Firestore profile is already updated
+  }
+
+  return { displayName: safeDisplayName, callsign: safeCallsign };
+}
+
+async function deleteDocsByQuery(q: ReturnType<typeof query>): Promise<void> {
+  const snap = await getDocs(q);
+  if (snap.empty) return;
+  for (const d of snap.docs) {
+    await deleteDoc(d.ref);
+  }
+}
+
+export async function deleteAccountDataAndUser(user: User): Promise<void> {
+  const uid = user.uid;
+
+  // Check recent sign-in BEFORE deleting any Firestore records so users never lose data
+  // only to have deleteUser(user) fail with auth/requires-recent-login.
+  if (!user.isAnonymous) {
+    const lastSignInMs = user.metadata?.lastSignInTime ? Date.parse(user.metadata.lastSignInTime) : 0;
+    const RECENT_LIMIT_MS = 4 * 60 * 1000;
+    if (!lastSignInMs || Date.now() - lastSignInMs > RECENT_LIMIT_MS) {
+      throw new AuthSignInError(
+        'auth/requires-recent-login',
+        'For security, please sign in again first, then delete your account.',
+      );
+    }
+  }
+
+  // Verified accounts remove friends, recentPlayers, friendRequests, and teamInvites first.
+  // Existing firestore.rules restrict those deletes to verified non-anonymous users.
+  if (!user.isAnonymous) {
+    try {
+      await deleteDocsByQuery(
+        query(collection(db, 'users', uid, 'friends'), where('ownerId', '==', uid), limit(200)),
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `users/${uid}/friends`);
+      throw error;
+    }
+
+    try {
+      await deleteDocsByQuery(
+        query(collection(db, 'users', uid, 'recentPlayers'), where('ownerId', '==', uid), limit(200)),
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `users/${uid}/recentPlayers`);
+      throw error;
+    }
+
+    try {
+      await deleteDocsByQuery(
+        query(collection(db, 'friendRequests'), where('fromUid', '==', uid), limit(200)),
+      );
+      await deleteDocsByQuery(
+        query(collection(db, 'friendRequests'), where('toUid', '==', uid), limit(200)),
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'friendRequests');
+      throw error;
+    }
+
+    try {
+      await deleteDocsByQuery(
+        query(collection(db, 'teamInvites'), where('fromUid', '==', uid), limit(200)),
+      );
+      await deleteDocsByQuery(
+        query(collection(db, 'teamInvites'), where('toUid', '==', uid), limit(200)),
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, 'teamInvites');
+      throw error;
+    }
+  }
+
+  try {
+    await deleteDoc(doc(db, 'playerProfiles', uid));
+  } catch (error) {
+    if (!(user.isAnonymous && isPermissionDenied(error))) {
+      handleFirestoreError(error, OperationType.DELETE, `playerProfiles/${uid}`);
+      throw error;
+    }
+  }
+
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+  } catch (error) {
+    if (!(user.isAnonymous && isPermissionDenied(error))) {
+      handleFirestoreError(error, OperationType.DELETE, `users/${uid}`);
+      throw error;
+    }
+  }
+
+  try {
+    await deleteUser(user);
+  } catch (error) {
+    const { code, message } = formatAuthError(error);
+    throw new AuthSignInError(code, message);
+  }
+
+  await callNativeSignOut();
 }
 
 export async function loadUserSettings(

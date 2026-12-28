@@ -2,8 +2,8 @@
 // Shared by both client and authoritative server.
 // No Three.js, DOM, Node, Math.random, or rendering-time APIs allowed here.
 
-import type { SharedBoxObstacle } from './mapData';
-import { MOVEMENT_CONSTANTS, TANK_RADIUS, type EffectiveTankStats } from './tankStats';
+import type { SharedBoxObstacle } from './mapData.ts';
+import { MOVEMENT_CONSTANTS, TANK_RADIUS, type EffectiveTankStats } from './tankStats.ts';
 
 export const SERVER_TICK_HZ = 30;
 export const FIXED_DT = 1 / SERVER_TICK_HZ;

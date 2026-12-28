@@ -27,9 +27,60 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Prepare Google Sign-In config (when configured)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -z "${GOOGLE_SERVICES_JSON}" ]; then
+            echo "GOOGLE_SERVICES_JSON secret not set — building APK without native Google Sign-In (Guest / Email sign-in still work)."
+            exit 0
+          fi
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const raw = process.env.GOOGLE_SERVICES_JSON || '';
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            console.error('ERROR: GOOGLE_SERVICES_JSON secret is not valid JSON.');
+            process.exit(1);
+          }
+          const clients = Array.isArray(parsed.client) ? parsed.client : [];
+          const matchedClient = clients.find(
+            (c) => c?.client_info?.android_client_info?.package_name === 'com.tankrush.game',
+          );
+          if (!matchedClient) {
+            console.error('ERROR: GOOGLE_SERVICES_JSON does not contain Android package com.tankrush.game.');
+            process.exit(1);
+          }
+          const findWebClientId = (list) => {
+            if (!Array.isArray(list)) return '';
+            const entry = list.find((o) => Number(o?.client_type) === 3 && typeof o?.client_id === 'string' && o.client_id.trim());
+            return entry ? entry.client_id.trim() : '';
+          };
+          let webClientId = findWebClientId(matchedClient.oauth_client);
+          if (!webClientId) {
+            for (const c of clients) {
+              webClientId = findWebClientId(c?.oauth_client);
+              if (webClientId) break;
+            }
+          }
+          if (!webClientId) {
+            console.error('ERROR: GOOGLE_SERVICES_JSON does not contain a Web OAuth client (client_type: 3). Enable Google Sign-In in Firebase Console and re-download google-services.json.');
+            process.exit(1);
+          }
+          fs.writeFileSync('/tmp/google-services.json', JSON.stringify(parsed, null, 2), 'utf8');
+          fs.writeFileSync('/tmp/google-web-client-id.txt', webClientId, 'utf8');
+          if (process.env.GITHUB_ENV) {
+            fs.appendFileSync(process.env.GITHUB_ENV, `VITE_GOOGLE_WEB_CLIENT_ID=${webClientId}\n`, 'utf8');
+          }
+          const masked = webClientId.length > 24 ? `${webClientId.slice(0, 17)}...${webClientId.slice(-26)}` : '***';
+          console.log(`Validated google-services.json for com.tankrush.game (Web client ID: ${masked}).`);
+          EOF
+
       - name: Build web app
         env:
-          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL || 'https://tank-rush-1727.ai.studio' }}
           VITE_TURN_URLS: ${{ vars.VITE_TURN_URLS }}
           VITE_TURN_USERNAME: ${{ secrets.VITE_TURN_USERNAME }}
           VITE_TURN_CREDENTIAL: ${{ secrets.VITE_TURN_CREDENTIAL }}
@@ -49,52 +100,57 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -z "${GOOGLE_SERVICES_JSON}" ]; then
-            echo "GOOGLE_SERVICES_JSON secret not set — building APK without native Google Sign-In (Guest / Email sign-in still work)."
+          if [ -z "${GOOGLE_SERVICES_JSON}" ] || [ ! -f /tmp/google-services.json ]; then
+            echo "Skipping native Google Sign-In setup (GOOGLE_SERVICES_JSON not configured)."
             exit 0
           fi
+          cp /tmp/google-services.json android/app/google-services.json
           node --input-type=module <<'EOF'
           import fs from 'node:fs';
-          const raw = process.env.GOOGLE_SERVICES_JSON || '';
-          let parsed;
-          try {
-            parsed = JSON.parse(raw);
-          } catch {
-            console.error('ERROR: GOOGLE_SERVICES_JSON secret is not valid JSON.');
-            process.exit(1);
-          }
-          const clients = Array.isArray(parsed.client) ? parsed.client : [];
-          const hasPackage = clients.some(
-            (c) => c?.client_info?.android_client_info?.package_name === 'com.tankrush.game',
-          );
-          if (!hasPackage) {
-            console.error('ERROR: GOOGLE_SERVICES_JSON does not contain Android package com.tankrush.game.');
-            process.exit(1);
-          }
-          fs.writeFileSync('android/app/google-services.json', JSON.stringify(parsed, null, 2), 'utf8');
+          const webClientId = fs.readFileSync('/tmp/google-web-client-id.txt', 'utf8').trim();
           const cfgPath = 'capacitor.config.json';
           const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          cfg.appId = 'com.tankrush.game';
           cfg.plugins = {
             ...(cfg.plugins || {}),
             FirebaseAuthentication: {
               skipNativeAuth: true,
               providers: ['google.com'],
+              serverClientId: webClientId,
             },
           };
           fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-          EOF
-          npm install --legacy-peer-deps @capacitor-firebase/authentication@7
-          npx cap sync android
-          node --input-type=module <<'EOF'
-          import fs from 'node:fs';
+
+          const stringsPath = 'android/app/src/main/res/values/strings.xml';
+          if (fs.existsSync(stringsPath)) {
+            let xml = fs.readFileSync(stringsPath, 'utf8');
+            const escaped = webClientId.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            if (xml.includes('name="default_web_client_id"')) {
+              xml = xml.replace(
+                /<string name="default_web_client_id"[^>]*>.*?<\/string>/,
+                `<string name="default_web_client_id" translatable="false">${escaped}</string>`,
+              );
+            } else {
+              xml = xml.replace(
+                '</resources>',
+                `    <string name="default_web_client_id" translatable="false">${escaped}</string>\n</resources>`,
+              );
+            }
+            fs.writeFileSync(stringsPath, xml, 'utf8');
+          }
+
           const varsPath = 'android/variables.gradle';
           if (fs.existsSync(varsPath)) {
             let vars = fs.readFileSync(varsPath, 'utf8');
             if (!vars.includes('rgcfaIncludeGoogle')) {
               vars = vars.replace(/ext\s*\{/, 'ext {\n    rgcfaIncludeGoogle = true');
-              fs.writeFileSync(varsPath, vars, 'utf8');
             }
+            if (!vars.includes('androidxCredentialsVersion')) {
+              vars = vars.replace(/ext\s*\{/, "ext {\n    androidxCredentialsVersion = '1.3.0'");
+            }
+            fs.writeFileSync(varsPath, vars, 'utf8');
           }
+
           const rootGradlePath = 'android/build.gradle';
           if (fs.existsSync(rootGradlePath)) {
             let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
@@ -106,6 +162,7 @@ jobs:
               fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
             }
           }
+
           const appGradlePath = 'android/app/build.gradle';
           if (fs.existsSync(appGradlePath)) {
             let appGradle = fs.readFileSync(appGradlePath, 'utf8');
@@ -115,6 +172,9 @@ jobs:
             }
           }
           EOF
+          npm install --legacy-peer-deps @capacitor-firebase/authentication@7
+          npx cap sync android
+          rm -f /tmp/google-services.json /tmp/google-web-client-id.txt
           echo "Native Google Sign-In enabled for com.tankrush.game."
 
       - name: Generate Android launcher icons and splash screens

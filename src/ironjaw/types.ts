@@ -172,6 +172,7 @@ export interface RoomPlayer {
   hullColor: string;
   upgrades?: TankUpgrades;
   team?: TeamId | null;
+  ready?: boolean;
   x: number;
   z: number;
   vx: number;

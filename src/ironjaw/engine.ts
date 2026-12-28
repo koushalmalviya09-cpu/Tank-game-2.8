@@ -5,6 +5,7 @@ import { DesertAssetLoader, type DesertAssetBundle } from '../assets/desertAsset
 import { PlayerTankLoader } from '../assets/playerTankLoader';
 import { IronjawAudio } from './audio';
 import { createBattlefieldMap, type BattleMap } from './map';
+import { LobbyGarageScene, type LobbySquadMember } from './lobbyScene';
 import type { IronjawMultiplayerClient } from './multiplayer';
 import { createTankRig, type TankRig } from './tank';
 import { createDesertTextures, type DesertTextures } from './textures';
@@ -351,6 +352,8 @@ export class IronjawEngine {
   private hemiLight: THREE.HemisphereLight;
   private muzzleLight: THREE.PointLight;
   private textures: DesertTextures;
+  private lobbyScene: LobbyGarageScene;
+  private lobbyHasSquadSync = false;
   private map: BattleMap;
   private mapId: MapId = 'desert';
   private lightingPreset: LightingPreset = 'golden';
@@ -549,6 +552,14 @@ export class IronjawEngine {
 
     this.maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createDesertTextures(this.maxAniso);
+    this.lobbyScene = new LobbyGarageScene(
+      this.textures,
+      this.envTex,
+      this.isSoftwareGl,
+      this.quality !== 'low',
+    );
+    this.lobbyScene.setViewport(w, h);
+    this.syncDefaultLobbyTank();
     this.map = createBattlefieldMap(this.mapId, this.textures);
     this.scene.add(this.map.group);
 
@@ -578,6 +589,7 @@ export class IronjawEngine {
         for (const t of this.tanks.values()) {
           t.rig.attachAvcModel(gltf, cast);
         }
+        this.lobbyScene.setAvcModel(gltf, cast);
       })
       .catch(() => {
         // Procedural tank fallback stays active
@@ -585,7 +597,7 @@ export class IronjawEngine {
   }
 
   private loadDesertAssetsIfNeeded(): void {
-    if (this.mapId !== 'desert' || this.disposed) return;
+    if (this.disposed) return;
     if (this.desertBundle) {
       this.applyDesertBundleToScene(this.desertBundle);
       return;
@@ -594,36 +606,43 @@ export class IronjawEngine {
     this.desertLoader
       .loadAll(this.maxAniso, this.quality)
       .then((bundle) => {
-        if (this.disposed || this.mapId !== 'desert' || this.desertLoadGen !== myGen) return;
+        if (this.disposed || this.desertLoadGen !== myGen) return;
         this.desertBundle = bundle;
         this.applyDesertBundleToScene(bundle);
       })
       .catch(() => {
-        // Soft fallback: procedural Desert textures, tank, and clear blue sky dome remain active
+        // Soft fallback: procedural Desert textures, tank, and atmospheric sky dome remain active
       });
   }
 
   private applyDesertBundleToScene(bundle: DesertAssetBundle): void {
-    this.map.applyDesertAssets?.(bundle, this.quality);
-
     if (bundle.envExr && !this.desertEnvTarget) {
       try {
         const pmrem = new THREE.PMREMGenerator(this.renderer);
         pmrem.compileEquirectangularShader();
         this.desertEnvTarget = pmrem.fromEquirectangular(bundle.envExr);
-        this.scene.environment = this.desertEnvTarget.texture;
         pmrem.dispose();
       } catch {
         // Keep RoomEnvironment fallback
-        this.scene.environment = this.envTex;
       }
     }
 
+    const activeEnv = this.desertEnvTarget?.texture ?? this.envTex;
+    const cast = !this.isSoftwareGl && this.quality !== 'low';
+    this.lobbyScene.applyDesertBundle(bundle, activeEnv, cast);
+
+    if (this.mapId === 'desert') {
+      this.map.applyDesertAssets?.(bundle, this.quality);
+      this.scene.environment = activeEnv;
+    } else {
+      this.scene.environment = this.envTex;
+    }
   }
 
   private releaseDesertAssets(): void {
     this.desertLoadGen += 1;
     this.scene.environment = this.envTex;
+    this.lobbyScene.setEnvironment(this.envTex);
     if (this.desertEnvTarget) {
       this.desertEnvTarget.dispose();
       this.desertEnvTarget = null;
@@ -753,10 +772,6 @@ export class IronjawEngine {
 
   setMap(nextMapId: MapId): void {
     if (this.mapId === nextMapId) return;
-    const leavingDesert = this.mapId === 'desert' && nextMapId !== 'desert';
-    if (leavingDesert) {
-      this.releaseDesertAssets();
-    }
     this.mapId = nextMapId;
     this.scene.remove(this.map.group);
     this.map.dispose();
@@ -771,6 +786,9 @@ export class IronjawEngine {
     }
     if (nextMapId === 'desert') {
       this.loadDesertAssetsIfNeeded();
+    } else {
+      // Keep the lobby HDRI & desert assets alive across map switches
+      this.scene.environment = this.envTex;
     }
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -797,6 +815,7 @@ export class IronjawEngine {
       for (const t of this.tanks.values()) {
         t.rig.setShadowEnabled(enableShadows);
       }
+      this.lobbyScene.setQuality(q);
       if (enableShadows) {
         const res = q === 'high' ? (this.isMobileTouch ? 1024 : 2048) : 1024;
         if (this.sunLight.shadow.mapSize.x !== res) {
@@ -900,7 +919,7 @@ export class IronjawEngine {
     paintId?: TankPaintId,
     upgrades?: TankUpgrades,
   ): void {
-    this.selfName = name.trim().slice(0, 14) || 'Ranger';
+    this.selfName = name.trim().slice(0, 24) || 'Ranger';
     this.selfLoadout = getLoadout(loadoutId);
     if (paintId) {
       this.selfPaint = getPaintById(paintId);
@@ -919,6 +938,38 @@ export class IronjawEngine {
       self.hp = this.phase === 'TITLE' || this.phase === 'LOBBY' ? self.maxHp : Math.min(self.hp, self.maxHp);
       self.rig.setPalette(self.paint.hullColor, self.paint.camoAccent, self.paint.turretColor);
     }
+    if (!this.lobbyHasSquadSync) {
+      this.syncDefaultLobbyTank();
+    }
+  }
+
+  private syncDefaultLobbyTank(): void {
+    this.lobbyScene.syncSquad(
+      [
+        {
+          id: 'self',
+          name: this.selfName,
+          loadoutId: this.selfLoadout.id,
+          hullColor: this.selfPaint.hullColor,
+          ready: false,
+          isSelf: true,
+        },
+      ],
+      'ffa',
+    );
+  }
+
+  setLobbySquad(members: LobbySquadMember[], matchMode: MatchMode): void {
+    this.lobbyHasSquadSync = members.length > 0;
+    if (members.length === 0) {
+      this.syncDefaultLobbyTank();
+      return;
+    }
+    this.lobbyScene.syncSquad(members, matchMode);
+  }
+
+  setLobbyViewportMode(mode: 'title' | 'squad'): void {
+    this.lobbyScene.setViewportMode(mode);
   }
 
   private clearTanks(): void {
@@ -2719,17 +2770,24 @@ export class IronjawEngine {
     this.lastTs = now;
     this.elapsed += dt;
 
-    this.stepPhysics(dt);
-    this.updateEffects(dt);
-    this.updateCamera(dt);
+    const isLobbyView = this.phase === 'TITLE' || this.phase === 'LOBBY';
+    if (isLobbyView) {
+      this.lobbyScene.update(dt, this.elapsed);
+      this.audio.updateEngine(0, false);
+      this.renderer.render(this.lobbyScene.scene, this.lobbyScene.camera);
+    } else {
+      this.stepPhysics(dt);
+      this.updateEffects(dt);
+      this.updateCamera(dt);
 
-    const self = this.tanks.get(this.selfId);
-    this.audio.updateEngine(
-      self ? Math.min(1, Math.hypot(self.vx, self.vz) / 18) : 0,
-      this.phase === 'PLAYING' && Boolean(self?.alive),
-    );
+      const self = this.tanks.get(this.selfId);
+      this.audio.updateEngine(
+        self ? Math.min(1, Math.hypot(self.vx, self.vz) / 18) : 0,
+        this.phase === 'PLAYING' && Boolean(self?.alive),
+      );
 
-    this.renderer.render(this.scene, this.camera);
+      this.renderer.render(this.scene, this.camera);
+    }
     if (this.showFps) {
       this.fpsFrames += 1;
       this.fpsAccum += dt;
@@ -2750,6 +2808,7 @@ export class IronjawEngine {
     if (w <= 0 || h <= 0) return;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.lobbyScene.setViewport(w, h);
     this.renderer.setSize(w, h);
   };
 
@@ -2948,6 +3007,7 @@ export class IronjawEngine {
     this.crates = [];
 
     this.clearTanks();
+    this.lobbyScene.dispose();
     this.avcTankGltf = null;
     this.playerTankLoader.dispose();
     this.releaseDesertAssets();

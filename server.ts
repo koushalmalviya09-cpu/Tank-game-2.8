@@ -9,7 +9,7 @@ import {
   spawnSlotsForMap as sharedSpawnSlotsForMap,
   teamSpawnSlotsForMap as sharedTeamSpawnSlotsForMap,
   getMapData,
-} from './src/shared/mapData';
+} from './src/shared/mapData.ts';
 import {
   FIXED_DT,
   INPUT_TIMEOUT_MS,
@@ -22,14 +22,14 @@ import {
   validateInputMessage,
   type TankMoveInput,
   type V2SnapshotPlayer,
-} from './src/shared/movement';
+} from './src/shared/movement.ts';
 import {
   TANK_RADIUS,
   computeEffectiveStats,
   getLoadout,
   sanitizeUpgrades as sharedSanitizeUpgrades,
   type TankUpgrades,
-} from './src/shared/tankStats';
+} from './src/shared/tankStats.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -62,6 +62,7 @@ interface RoomPlayerRecord {
   hullColor: string;
   upgrades: TankUpgradesRecord;
   team: TeamId | null;
+  ready: boolean;
   x: number;
   z: number;
   vx: number;
@@ -208,7 +209,7 @@ function makeRoomCode(): string {
 
 function cleanName(raw: unknown): string {
   if (typeof raw !== 'string') return 'Ranger';
-  const s = raw.replace(/[^\w\s\-']/g, '').trim().slice(0, 14);
+  const s = raw.replace(/[^\p{L}\p{N} @._\-']/gu, '').trim().slice(0, 24);
   return s || 'Ranger';
 }
 
@@ -295,6 +296,7 @@ function serializePlayerForRoom(p: RoomPlayerRecord) {
     hullColor: p.hullColor,
     upgrades: p.upgrades,
     team: p.team,
+    ready: Boolean(p.ready),
     x: p.x,
     z: p.z,
     vx: p.vx,
@@ -755,6 +757,7 @@ async function startServer() {
             hullColor: cleanHex(msg.hullColor, '#b5986f'),
             upgrades,
             team,
+            ready: false,
             x: slot.x,
             z: slot.z,
             vx: 0,
@@ -854,6 +857,7 @@ async function startServer() {
             hullColor: cleanHex(msg.hullColor, '#5c6650'),
             upgrades,
             team,
+            ready: false,
             x: slot.x,
             z: slot.z,
             vx: 0,
@@ -1053,6 +1057,48 @@ async function startServer() {
           break;
         }
 
+        case 'room:ready': {
+          if (!meta.roomCode) return;
+          const room = rooms.get(meta.roomCode);
+          const p = room?.players.get(meta.id);
+          if (!room || !p || room.phase !== 'lobby') return;
+          p.ready = Boolean(msg.ready);
+          broadcast(room, { type: 'room:state', room: serializeRoom(room) });
+          break;
+        }
+
+        case 'room:kick': {
+          if (!meta.roomCode) return;
+          const room = rooms.get(meta.roomCode);
+          if (!room || room.hostId !== meta.id || room.phase !== 'lobby') return;
+          const targetId = typeof msg.targetId === 'string' ? msg.targetId : '';
+          if (!targetId || targetId === meta.id) return;
+          const targetPlayer = room.players.get(targetId);
+          if (!targetPlayer) return;
+          const targetWs = room.sockets.get(targetId);
+          if (targetWs) {
+            const targetMeta = clientMeta.get(targetWs);
+            if (targetMeta) targetMeta.roomCode = null;
+            send(targetWs, {
+              type: 'room:kicked',
+              message: 'You were removed by the party leader.',
+            });
+          }
+          room.players.delete(targetId);
+          room.sockets.delete(targetId);
+          room.lastHitAt.delete(targetId);
+          room.recentKills.delete(targetId);
+          const hadVoice = room.voicePeers.delete(targetId);
+          broadcast(room, { type: 'player:left', id: targetId });
+          if (hadVoice) broadcastVoicePeers(room);
+          broadcast(room, {
+            type: 'room:notice',
+            message: `${targetPlayer.name} was removed from the squad.`,
+          });
+          broadcast(room, { type: 'room:state', room: serializeRoom(room) });
+          break;
+        }
+
         case 'room:leave': {
           leaveRoom(ws);
           break;
@@ -1127,6 +1173,7 @@ async function startServer() {
           room.phase = 'lobby';
           room.countdownEndsAt = null;
           room.startedAt = null;
+          for (const pl of room.players.values()) pl.ready = false;
           resetPlayersForMatch(room, true);
           room.settingsVersion += 1;
           broadcast(room, { type: 'room:state', room: serializeRoom(room) });

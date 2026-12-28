@@ -1692,7 +1692,7 @@ float desertTrailMask(vec2 xz) {
               `#include <map_fragment>
 float dMask = desertTrailMask(vBlendWorldXZ);
 vec2 rUv = vBlendWorldXZ * uRockyScale;
-vec3 rDiffLin = pow(texture2D(uRockyDiff, rUv).rgb, vec3(2.2));
+vec3 rDiffLin = texture2D(uRockyDiff, rUv).rgb;
 diffuseColor.rgb = mix(diffuseColor.rgb, rDiffLin, dMask);`,
             )
             .replace(

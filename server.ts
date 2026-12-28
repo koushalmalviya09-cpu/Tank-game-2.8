@@ -5,10 +5,38 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  spawnSlotsForMap as sharedSpawnSlotsForMap,
+  teamSpawnSlotsForMap as sharedTeamSpawnSlotsForMap,
+  getMapData,
+} from './src/shared/mapData';
+import {
+  FIXED_DT,
+  INPUT_TIMEOUT_MS,
+  MAX_INPUTS_PER_SEC,
+  SERVER_TICK_HZ,
+  SNAPSHOT_HZ,
+  resolveTankPairCollisions,
+  round2,
+  stepTankMovement,
+  validateInputMessage,
+  type TankMoveInput,
+  type V2SnapshotPlayer,
+} from './src/shared/movement';
+import {
+  TANK_RADIUS,
+  computeEffectiveStats,
+  getLoadout,
+  sanitizeUpgrades as sharedSanitizeUpgrades,
+  type TankUpgrades,
+} from './src/shared/tankStats';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+const SKIP_VITE = process.env.SKIP_VITE === '1' || process.env.SKIP_VITE === 'true';
+// Feature flag: default OFF so existing netcode stays completely unchanged unless opted in.
+const NETCODE_V2 = process.env.NETCODE_V2 === '1' || process.env.NETCODE_V2 === 'true';
 
 type RoomPhase = 'lobby' | 'countdown' | 'playing' | 'finished';
 type LoadoutId = 'sandstorm' | 'viper' | 'ironclad';
@@ -18,12 +46,7 @@ type TeamSize = 2 | 4;
 type TeamId = 'blue' | 'red';
 type VoiceChannel = 'all' | 'team';
 
-interface TankUpgradesRecord {
-  armor: number;
-  speed: number;
-  damage: number;
-  reload: number;
-}
+type TankUpgradesRecord = TankUpgrades;
 
 interface VoicePeerRecord {
   id: string;
@@ -55,6 +78,15 @@ interface RoomPlayerRecord {
   score: number;
   seq: number;
   spawnEpoch: number;
+  // Authoritative NETCODE_V2 per-player state (unused when NETCODE_V2 is OFF)
+  v2LastSeq: number;
+  v2LastInputAt: number;
+  v2LatestInput: TankMoveInput;
+  v2BoostEnergy: number;
+  v2BoostActive: boolean;
+  v2RateWindowStart: number;
+  v2RateCount: number;
+  v2LastRejectLogAt: number;
 }
 
 interface RoomRecord {
@@ -80,6 +112,11 @@ interface RoomRecord {
   countdownTimer: ReturnType<typeof setTimeout> | null;
   roundTimer: ReturnType<typeof setTimeout> | null;
   emptyTimer: ReturnType<typeof setTimeout> | null;
+  simTimer: ReturnType<typeof setInterval> | null;
+  simTick: number;
+  simAccumulator: number;
+  snapAccumulator: number;
+  simLastMs: number;
 }
 
 const rooms = new Map<string, RoomRecord>();
@@ -90,91 +127,32 @@ const MAX_PLAYERS = 8;
 const ROUND_SECONDS = 180;
 const TARGET_KILLS = 15;
 
-const SPAWN_SLOTS: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -82, z: -64, yaw: Math.PI * 0.25 },
-  { x: 82, z: 64, yaw: -Math.PI * 0.75 },
-  { x: 82, z: -64, yaw: -Math.PI * 0.25 },
-  { x: -82, z: 64, yaw: Math.PI * 0.75 },
-  { x: 0, z: -92, yaw: 0 },
-  { x: 0, z: 92, yaw: Math.PI },
-  { x: -92, z: 0, yaw: Math.PI * 0.5 },
-  { x: 92, z: 0, yaw: -Math.PI * 0.5 },
-];
+const netcodeStats = {
+  totalTicks: 0,
+  totalTickMs: 0,
+  totalSnapshots: 0,
+  rejectedInputs: 0,
+  droppedMessages: 0,
+  idleStops: 0,
+};
 
-const TEAM_SPAWN_BLUE: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -82, z: -56, yaw: Math.PI * 0.35 },
-  { x: -82, z: 56, yaw: Math.PI * 0.65 },
-  { x: -96, z: -18, yaw: Math.PI * 0.5 },
-  { x: -96, z: 18, yaw: Math.PI * 0.5 },
-];
-
-const TEAM_SPAWN_RED: Array<{ x: number; z: number; yaw: number }> = [
-  { x: 82, z: 56, yaw: -Math.PI * 0.65 },
-  { x: 82, z: -56, yaw: -Math.PI * 0.35 },
-  { x: 96, z: 18, yaw: -Math.PI * 0.5 },
-  { x: 96, z: -18, yaw: -Math.PI * 0.5 },
-];
-
-const ALPINE_SPAWN_BLUE: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -64, z: -88, yaw: 0.25 },
-  { x: 0, z: -92, yaw: 0 },
-  { x: 64, z: -88, yaw: -0.25 },
-  { x: -28, z: -78, yaw: 0.1 },
-];
-
-const ALPINE_SPAWN_RED: Array<{ x: number; z: number; yaw: number }> = [
-  { x: 64, z: 88, yaw: Math.PI - 0.25 },
-  { x: 0, z: 92, yaw: Math.PI },
-  { x: -64, z: 88, yaw: Math.PI + 0.25 },
-  { x: 28, z: 78, yaw: Math.PI + 0.1 },
-];
-
-const VALLEY_SPAWN_SLOTS: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -135, z: -85, yaw: Math.PI * 0.3 },
-  { x: 135, z: 75, yaw: -Math.PI * 0.7 },
-  { x: 135, z: -85, yaw: -Math.PI * 0.3 },
-  { x: -135, z: 75, yaw: Math.PI * 0.7 },
-  { x: 0, z: -175, yaw: 0 },
-  { x: 0, z: 215, yaw: Math.PI },
-  { x: -210, z: 0, yaw: Math.PI * 0.5 },
-  { x: 210, z: 0, yaw: -Math.PI * 0.5 },
-];
-
-const VALLEY_SPAWN_BLUE: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -210, z: -48, yaw: Math.PI * 0.45 },
-  { x: -210, z: 48, yaw: Math.PI * 0.55 },
-  { x: -145, z: -110, yaw: Math.PI * 0.32 },
-  { x: -145, z: 110, yaw: Math.PI * 0.68 },
-];
-
-const VALLEY_SPAWN_RED: Array<{ x: number; z: number; yaw: number }> = [
-  { x: 210, z: 48, yaw: -Math.PI * 0.55 },
-  { x: 210, z: -48, yaw: -Math.PI * 0.45 },
-  { x: 145, z: 110, yaw: -Math.PI * 0.68 },
-  { x: 145, z: -110, yaw: -Math.PI * 0.32 },
-];
-
-const ALPINE_SPAWN_SLOTS: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -64, z: -88, yaw: 0.25 },
-  { x: 64, z: 88, yaw: Math.PI - 0.25 },
-  { x: 64, z: -88, yaw: -0.25 },
-  { x: -64, z: 88, yaw: Math.PI + 0.25 },
-  { x: 0, z: -92, yaw: 0 },
-  { x: 0, z: 92, yaw: Math.PI },
-  { x: -28, z: -78, yaw: 0.1 },
-  { x: 28, z: 78, yaw: Math.PI + 0.1 },
-];
+function makeNeutralInput(turret = 0, gunPitch = 0): TankMoveInput {
+  return {
+    throttle: 0,
+    steer: 0,
+    turret,
+    gunPitch,
+    boost: false,
+    firePressed: false,
+  };
+}
 
 function spawnSlotsForMap(mapId: MapId) {
-  if (mapId === 'valley') return VALLEY_SPAWN_SLOTS;
-  if (mapId === 'alpine') return ALPINE_SPAWN_SLOTS;
-  return SPAWN_SLOTS;
+  return sharedSpawnSlotsForMap(mapId);
 }
 
 function teamSpawnSlotsForMap(mapId: MapId, team: TeamId) {
-  if (mapId === 'valley') return team === 'blue' ? VALLEY_SPAWN_BLUE : VALLEY_SPAWN_RED;
-  if (mapId === 'alpine') return team === 'blue' ? ALPINE_SPAWN_BLUE : ALPINE_SPAWN_RED;
-  return team === 'blue' ? TEAM_SPAWN_BLUE : TEAM_SPAWN_RED;
+  return sharedTeamSpawnSlotsForMap(mapId, team);
 }
 
 function pickBalancedTeam(room: RoomRecord): TeamId {
@@ -261,61 +239,19 @@ function cleanChannel(raw: unknown): VoiceChannel {
 }
 
 function sanitizeUpgrades(raw: unknown): TankUpgradesRecord {
-  if (!raw || typeof raw !== 'object') {
-    return { armor: 2, speed: 2, damage: 2, reload: 2 };
-  }
-  const src = raw as Partial<Record<keyof TankUpgradesRecord, unknown>>;
-  const clamp = (v: unknown) => {
-    const n = Math.floor(Number(v));
-    if (!Number.isFinite(n)) return 0;
-    return Math.max(0, Math.min(4, n));
-  };
-  let armor = clamp(src.armor);
-  let speed = clamp(src.speed);
-  let damage = clamp(src.damage);
-  let reload = clamp(src.reload);
-  let excess = armor + speed + damage + reload - 8;
-  if (excess > 0) {
-    const vals: TankUpgradesRecord = { armor, speed, damage, reload };
-    const order: Array<keyof TankUpgradesRecord> = ['reload', 'damage', 'speed', 'armor'];
-    for (const k of order) {
-      if (excess <= 0) break;
-      const drop = Math.min(vals[k], excess);
-      vals[k] -= drop;
-      excess -= drop;
-    }
-    armor = vals.armor;
-    speed = vals.speed;
-    damage = vals.damage;
-    reload = vals.reload;
-  }
-  return { armor, speed, damage, reload };
+  return sharedSanitizeUpgrades(raw);
 }
 
 function roomMaxPlayers(room: RoomRecord): number {
   return room.mode === 'team' ? room.teamSize * 2 : MAX_PLAYERS;
 }
 
-function baseHpForLoadout(id: LoadoutId): number {
-  if (id === 'viper') return 95;
-  if (id === 'ironclad') return 155;
-  return 120;
-}
-
 function maxHpForLoadout(id: LoadoutId, upgrades?: TankUpgradesRecord): number {
-  const u = sanitizeUpgrades(upgrades);
-  return Math.round(baseHpForLoadout(id) * (1 + u.armor * 0.06));
-}
-
-function baseDamageForLoadout(id: LoadoutId): number {
-  if (id === 'viper') return 29;
-  if (id === 'ironclad') return 48;
-  return 38;
+  return computeEffectiveStats(getLoadout(id), upgrades).maxHp;
 }
 
 function maxDamageForLoadout(id: LoadoutId, upgrades?: TankUpgradesRecord): number {
-  const u = sanitizeUpgrades(upgrades);
-  const upgraded = Math.round(baseDamageForLoadout(id) * (1 + u.damage * 0.05));
+  const upgraded = computeEffectiveStats(getLoadout(id), upgrades).damage;
   // Allow overcharge pickup multiplier (1.45x) + small rounding buffer
   return Math.ceil(upgraded * 1.45) + 4;
 }
@@ -328,10 +264,6 @@ function cleanHex(raw: unknown, fallback: string): string {
 function safeNum(raw: unknown, fallback = 0, min = -5000, max = 5000): number {
   const n = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
   return n < min ? min : n > max ? max : n;
-}
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
 }
 
 function send(ws: WebSocket, payload: Record<string, unknown>) {
@@ -355,6 +287,33 @@ function broadcastVoicePeers(room: RoomRecord) {
   });
 }
 
+function serializePlayerForRoom(p: RoomPlayerRecord) {
+  return {
+    id: p.id,
+    name: p.name,
+    loadoutId: p.loadoutId,
+    hullColor: p.hullColor,
+    upgrades: p.upgrades,
+    team: p.team,
+    x: p.x,
+    z: p.z,
+    vx: p.vx,
+    vz: p.vz,
+    hullYaw: p.hullYaw,
+    turretYaw: p.turretYaw,
+    pitch: p.pitch,
+    hp: p.hp,
+    maxHp: p.maxHp,
+    alive: p.alive,
+    kills: p.kills,
+    deaths: p.deaths,
+    damageDealt: p.damageDealt,
+    score: p.score,
+    seq: p.seq,
+    spawnEpoch: p.spawnEpoch,
+  };
+}
+
 function serializeRoom(room: RoomRecord) {
   return {
     code: room.code,
@@ -371,8 +330,141 @@ function serializeRoom(room: RoomRecord) {
     countdownEndsAt: room.countdownEndsAt,
     startedAt: room.startedAt,
     seed: room.seed,
-    players: Array.from(room.players.values()),
+    players: Array.from(room.players.values()).map(serializePlayerForRoom),
   };
+}
+
+function stopRoomSimulation(room: RoomRecord) {
+  if (room.simTimer) {
+    clearInterval(room.simTimer);
+    room.simTimer = null;
+  }
+}
+
+function stepRoomSimulation(room: RoomRecord) {
+  if (room.phase !== 'playing' || room.players.size === 0) return;
+
+  const nowMs = Date.now();
+  const mapData = getMapData(room.mapId);
+  const tanksForCollision: Array<{ x: number; z: number; alive: boolean; player: RoomPlayerRecord }> = [];
+
+  for (const p of room.players.values()) {
+    if (!p.alive) continue;
+    const isTimedOut = nowMs - p.v2LastInputAt >= INPUT_TIMEOUT_MS;
+    const input: TankMoveInput = isTimedOut
+      ? makeNeutralInput(p.turretYaw, p.pitch)
+      : p.v2LatestInput;
+    if (isTimedOut && (Math.abs(p.v2LatestInput.throttle) > 0 || Math.abs(p.v2LatestInput.steer) > 0)) {
+      p.v2LatestInput = makeNeutralInput(p.turretYaw, p.pitch);
+      netcodeStats.idleStops += 1;
+    }
+
+    const stats = computeEffectiveStats(getLoadout(p.loadoutId), p.upgrades);
+    const moveState = {
+      x: p.x,
+      z: p.z,
+      vx: p.vx,
+      vz: p.vz,
+      heading: p.hullYaw,
+      turret: p.turretYaw,
+      gunPitch: p.pitch,
+      boostEnergy: p.v2BoostEnergy,
+      boostActive: p.v2BoostActive,
+    };
+
+    stepTankMovement(moveState, input, stats, mapData.obstacles, mapData.halfExtent, FIXED_DT, TANK_RADIUS);
+
+    p.x = moveState.x;
+    p.z = moveState.z;
+    p.vx = moveState.vx;
+    p.vz = moveState.vz;
+    p.hullYaw = moveState.heading;
+    p.turretYaw = moveState.turret;
+    p.pitch = moveState.gunPitch;
+    p.v2BoostEnergy = moveState.boostEnergy;
+    p.v2BoostActive = moveState.boostActive;
+
+    tanksForCollision.push({ x: p.x, z: p.z, alive: p.alive, player: p });
+  }
+
+  if (tanksForCollision.length > 1) {
+    resolveTankPairCollisions(tanksForCollision, mapData.obstacles, mapData.halfExtent, TANK_RADIUS);
+    for (const entry of tanksForCollision) {
+      entry.player.x = entry.x;
+      entry.player.z = entry.z;
+    }
+  }
+
+  room.simTick += 1;
+}
+
+function broadcastSnapshot(room: RoomRecord) {
+  const players: V2SnapshotPlayer[] = [];
+  for (const p of room.players.values()) {
+    players.push({
+      id: p.id,
+      x: round2(p.x),
+      z: round2(p.z),
+      heading: round2(p.hullYaw),
+      turret: round2(p.turretYaw),
+      gunPitch: round2(p.pitch),
+      hp: round2(p.hp),
+      lastSeq: p.v2LastSeq,
+    });
+  }
+  broadcast(room, {
+    type: 'snap',
+    tick: room.simTick,
+    serverTime: Date.now(),
+    players,
+  });
+  netcodeStats.totalSnapshots += 1;
+}
+
+function startRoomSimulation(room: RoomRecord) {
+  if (!NETCODE_V2) return;
+  stopRoomSimulation(room);
+  room.simTick = 0;
+  room.simAccumulator = 0;
+  room.snapAccumulator = 0;
+  room.simLastMs = performance.now();
+  const snapIntervalSec = 1 / SNAPSHOT_HZ;
+  const nowWall = Date.now();
+  for (const p of room.players.values()) {
+    p.v2LastSeq = 0;
+    p.v2LastInputAt = nowWall;
+    p.v2LatestInput = makeNeutralInput(p.turretYaw, p.pitch);
+    p.v2BoostEnergy = 1;
+    p.v2BoostActive = false;
+    p.v2RateWindowStart = nowWall;
+    p.v2RateCount = 0;
+  }
+
+  // Poll at 10ms granularity and step fixed dt = 1/30s (30 Hz sim, 20 Hz snapshots)
+  room.simTimer = setInterval(() => {
+    if (room.phase !== 'playing') return;
+    const nowPerf = performance.now();
+    const rawElapsed = (nowPerf - room.simLastMs) / 1000;
+    room.simLastMs = nowPerf;
+    const clampedElapsed = Number.isFinite(rawElapsed) && rawElapsed > 0 ? Math.min(rawElapsed, 0.15) : 0;
+
+    room.simAccumulator += clampedElapsed;
+    room.snapAccumulator += clampedElapsed;
+
+    while (room.simAccumulator >= FIXED_DT) {
+      const tickStart = performance.now();
+      stepRoomSimulation(room);
+      const tickDur = performance.now() - tickStart;
+      netcodeStats.totalTicks += 1;
+      netcodeStats.totalTickMs += tickDur;
+      room.simAccumulator -= FIXED_DT;
+    }
+
+    if (room.snapAccumulator >= snapIntervalSec) {
+      broadcastSnapshot(room);
+      room.snapAccumulator %= snapIntervalSec;
+    }
+  }, 10);
 }
 
 function clearTimers(room: RoomRecord) {
@@ -388,6 +480,7 @@ function clearTimers(room: RoomRecord) {
     clearTimeout(room.emptyTimer);
     room.emptyTimer = null;
   }
+  stopRoomSimulation(room);
 }
 
 function resetPlayersForMatch(room: RoomRecord, bumpEpoch = true) {
@@ -420,6 +513,13 @@ function resetPlayersForMatch(room: RoomRecord, bumpEpoch = true) {
     p.damageDealt = 0;
     p.score = 0;
     p.seq = 0;
+    p.v2LastSeq = 0;
+    p.v2LastInputAt = Date.now();
+    p.v2LatestInput = makeNeutralInput(slot.yaw, 0);
+    p.v2BoostEnergy = 1;
+    p.v2BoostActive = false;
+    p.v2RateWindowStart = Date.now();
+    p.v2RateCount = 0;
     if (bumpEpoch) p.spawnEpoch += 1;
   });
 }
@@ -464,6 +564,7 @@ function endMatch(room: RoomRecord, winningTeam?: TeamId | null) {
     clearTimeout(room.roundTimer);
     room.roundTimer = null;
   }
+  stopRoomSimulation(room);
   room.phase = 'finished';
   let winner: TeamId | null = winningTeam ?? null;
   if (room.mode === 'team' && !winner) {
@@ -498,7 +599,24 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, rooms: rooms.size });
+    res.json({ ok: true, rooms: rooms.size, netcodeV2: NETCODE_V2 });
+  });
+
+  app.get('/api/netcode/stats', (_req, res) => {
+    const avgTickMs =
+      netcodeStats.totalTicks > 0 ? netcodeStats.totalTickMs / netcodeStats.totalTicks : 0;
+    res.json({
+      netcodeV2: NETCODE_V2,
+      tickRateHz: SERVER_TICK_HZ,
+      snapshotRateHz: SNAPSHOT_HZ,
+      rooms: rooms.size,
+      totalTicks: netcodeStats.totalTicks,
+      avgTickMs: Number(avgTickMs.toFixed(4)),
+      totalSnapshots: netcodeStats.totalSnapshots,
+      rejectedInputs: netcodeStats.rejectedInputs,
+      droppedMessages: netcodeStats.droppedMessages,
+      idleStops: netcodeStats.idleStops,
+    });
   });
 
   app.get('/api/rooms/:code', (req, res) => {
@@ -562,7 +680,60 @@ async function startServer() {
 
       switch (msg.type) {
         case 'ping': {
-          send(ws, { type: 'pong', t: typeof msg.t === 'number' && Number.isFinite(msg.t) ? msg.t : 0 });
+          send(ws, {
+            type: 'pong',
+            t: typeof msg.t === 'number' && Number.isFinite(msg.t) ? msg.t : 0,
+            serverTime: Date.now(),
+          });
+          break;
+        }
+
+        case 'input': {
+          if (!NETCODE_V2) return;
+          if (!meta.roomCode) return;
+          const room = rooms.get(meta.roomCode);
+          const p = room?.players.get(meta.id);
+          if (!room || !p || room.phase !== 'playing') return;
+
+          const nowMs = Date.now();
+          if (nowMs - p.v2RateWindowStart >= 1000) {
+            p.v2RateWindowStart = nowMs;
+            p.v2RateCount = 0;
+          }
+          p.v2RateCount += 1;
+          if (p.v2RateCount > MAX_INPUTS_PER_SEC) {
+            netcodeStats.droppedMessages += 1;
+            if (nowMs - p.v2LastRejectLogAt >= 1000) {
+              p.v2LastRejectLogAt = nowMs;
+              console.warn(`[netcode-v2] Dropped excess input from ${meta.id} (> ${MAX_INPUTS_PER_SEC}/s)`);
+            }
+            return;
+          }
+
+          const checked = validateInputMessage(msg);
+          if (!checked.ok) {
+            netcodeStats.rejectedInputs += 1;
+            if (nowMs - p.v2LastRejectLogAt >= 250) {
+              p.v2LastRejectLogAt = nowMs;
+              console.warn(`[netcode-v2] Rejected input from ${meta.id}: ${checked.reason}`);
+            }
+            return;
+          }
+
+          const input = checked.value;
+          if (input.seq <= p.v2LastSeq) {
+            return;
+          }
+          p.v2LastSeq = input.seq;
+          p.v2LastInputAt = nowMs;
+          p.v2LatestInput = {
+            throttle: input.throttle,
+            steer: input.steer,
+            turret: input.turret,
+            gunPitch: input.gunPitch,
+            boost: input.boost === true,
+            firePressed: input.firePressed,
+          };
           break;
         }
 
@@ -600,6 +771,14 @@ async function startServer() {
             score: 0,
             seq: 0,
             spawnEpoch: 1,
+            v2LastSeq: 0,
+            v2LastInputAt: Date.now(),
+            v2LatestInput: makeNeutralInput(slot.yaw, 0),
+            v2BoostEnergy: 1,
+            v2BoostActive: false,
+            v2RateWindowStart: Date.now(),
+            v2RateCount: 0,
+            v2LastRejectLogAt: 0,
           };
 
           const room: RoomRecord = {
@@ -625,6 +804,11 @@ async function startServer() {
             countdownTimer: null,
             roundTimer: null,
             emptyTimer: null,
+            simTimer: null,
+            simTick: 0,
+            simAccumulator: 0,
+            snapAccumulator: 0,
+            simLastMs: 0,
           };
 
           rooms.set(code, room);
@@ -686,6 +870,14 @@ async function startServer() {
             score: 0,
             seq: 0,
             spawnEpoch: 1,
+            v2LastSeq: 0,
+            v2LastInputAt: Date.now(),
+            v2LatestInput: makeNeutralInput(slot.yaw, 0),
+            v2BoostEnergy: 1,
+            v2BoostActive: false,
+            v2RateWindowStart: Date.now(),
+            v2RateCount: 0,
+            v2LastRejectLogAt: 0,
           };
 
           room.players.set(meta.id, player);
@@ -901,6 +1093,7 @@ async function startServer() {
             room.phase = 'playing';
             room.startedAt = Date.now();
             room.countdownEndsAt = null;
+            startRoomSimulation(room);
             broadcast(room, {
               type: 'round:start',
               startedAt: room.startedAt,
@@ -928,6 +1121,7 @@ async function startServer() {
           if (!room || room.hostId !== meta.id) return;
           if (room.countdownTimer) clearTimeout(room.countdownTimer);
           if (room.roundTimer) clearTimeout(room.roundTimer);
+          stopRoomSimulation(room);
           room.recentKills.clear();
           room.lastHitAt.clear();
           room.phase = 'lobby';
@@ -940,6 +1134,7 @@ async function startServer() {
         }
 
         case 'tank:state': {
+          if (NETCODE_V2) return;
           if (!meta.roomCode) return;
           const room = rooms.get(meta.roomCode);
           const p = room?.players.get(meta.id);
@@ -1236,32 +1431,34 @@ async function startServer() {
     ws.on('error', () => leaveRoom(ws));
   });
 
-  if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: {
-          server,
-          path: '/__vite_hmr',
+  if (!SKIP_VITE) {
+    if (!IS_PROD) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: {
+            server,
+            path: '/__vite_hmr',
+          },
         },
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
+        appType: 'spa',
       });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      if (fs.existsSync(distDir)) {
+        app.use(express.static(distDir));
+        app.get('*', (_req, res) => {
+          res.sendFile(path.join(distDir, 'index.html'));
+        });
+      }
     }
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Tank Rush! server running on http://localhost:${PORT}`);
+    console.log(`Tank Rush! server running on http://localhost:${PORT} (NETCODE_V2=${NETCODE_V2 ? 'ON' : 'OFF'})`);
   });
 }
 

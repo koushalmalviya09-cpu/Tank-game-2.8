@@ -1,3 +1,17 @@
+import {
+  DEFAULT_UPGRADES,
+  MAX_STAT_UPGRADE,
+  MAX_UPGRADE_POINTS,
+  TANK_LOADOUTS,
+  computeEffectiveStats,
+  getUpgradePointsUsed,
+  sanitizeUpgrades,
+  type TankLoadout,
+  type TankLoadoutId,
+  type TankUpgrades,
+} from '../shared/tankStats';
+import type { SharedBoxObstacle } from '../shared/mapData';
+
 export type GamePhase = 'TITLE' | 'LOBBY' | 'COUNTDOWN' | 'PLAYING' | 'ROUND_OVER';
 
 export type LightingPreset = 'golden' | 'midday' | 'duststorm';
@@ -30,73 +44,17 @@ export function normalizeQuality(value: string | null | undefined): GraphicsQual
   return 'high';
 }
 
-export interface TankUpgrades {
-  armor: number;
-  speed: number;
-  damage: number;
-  reload: number;
-}
-
-export const MAX_UPGRADE_POINTS = 8;
-export const MAX_STAT_UPGRADE = 4;
-
-export const DEFAULT_UPGRADES: TankUpgrades = {
-  armor: 2,
-  speed: 2,
-  damage: 2,
-  reload: 2,
+export {
+  DEFAULT_UPGRADES,
+  MAX_STAT_UPGRADE,
+  MAX_UPGRADE_POINTS,
+  TANK_LOADOUTS,
+  computeEffectiveStats,
+  getUpgradePointsUsed,
+  sanitizeUpgrades,
 };
-
-export function sanitizeUpgrades(raw: unknown): TankUpgrades {
-  if (!raw || typeof raw !== 'object') {
-    return { ...DEFAULT_UPGRADES };
-  }
-  const src = raw as Partial<Record<keyof TankUpgrades, unknown>>;
-  const clamp = (v: unknown) => {
-    const n = Math.floor(Number(v));
-    if (!Number.isFinite(n)) return 0;
-    return Math.max(0, Math.min(MAX_STAT_UPGRADE, n));
-  };
-  let armor = clamp(src.armor);
-  let speed = clamp(src.speed);
-  let damage = clamp(src.damage);
-  let reload = clamp(src.reload);
-  // Enforce fixed total point pool strictly so online matches stay fair
-  let excess = armor + speed + damage + reload - MAX_UPGRADE_POINTS;
-  if (excess > 0) {
-    const keys: Array<'reload' | 'damage' | 'speed' | 'armor'> = ['reload', 'damage', 'speed', 'armor'];
-    const vals: TankUpgrades = { armor, speed, damage, reload };
-    for (const k of keys) {
-      if (excess <= 0) break;
-      const drop = Math.min(vals[k], excess);
-      vals[k] -= drop;
-      excess -= drop;
-    }
-    ({ armor, speed, damage, reload } = vals);
-  }
-  return { armor, speed, damage, reload };
-}
-
-export function getUpgradePointsUsed(u: TankUpgrades): number {
-  return u.armor + u.speed + u.damage + u.reload;
-}
-
-export function computeEffectiveStats(loadout: TankLoadout, upgrades?: TankUpgrades): {
-  maxHp: number;
-  speed: number;
-  turnSpeed: number;
-  reloadSeconds: number;
-  damage: number;
-} {
-  const u = sanitizeUpgrades(upgrades ?? DEFAULT_UPGRADES);
-  return {
-    maxHp: Math.round(loadout.maxHp * (1 + u.armor * 0.06)),
-    speed: Number((loadout.speed * (1 + u.speed * 0.045)).toFixed(2)),
-    turnSpeed: Number((loadout.turnSpeed * (1 + u.speed * 0.035)).toFixed(2)),
-    reloadSeconds: Number((loadout.reloadSeconds * (1 - u.reload * 0.045)).toFixed(3)),
-    damage: Math.round(loadout.damage * (1 + u.damage * 0.05)),
-  };
-}
+export type { TankLoadout, TankLoadoutId, TankUpgrades };
+export type BoxObstacle = SharedBoxObstacle;
 
 export interface FriendProfile {
   uid: string;
@@ -144,63 +102,7 @@ export const MAP_OPTIONS: MapOption[] = [
   { id: 'valley', name: 'Redline Valley', tagline: '1200×1200 Mega Map' },
 ];
 
-export type TankLoadoutId = 'sandstorm' | 'viper' | 'ironclad';
-
-export interface TankLoadout {
-  id: TankLoadoutId;
-  name: string;
-  role: string;
-  hullColor: string;
-  camoAccent: string;
-  turretColor: string;
-  maxHp: number;
-  speed: number;
-  turnSpeed: number;
-  reloadSeconds: number;
-  damage: number;
-}
-
-export const TANK_LOADOUTS: TankLoadout[] = [
-  {
-    id: 'sandstorm',
-    name: 'M1 Sandstorm',
-    role: 'Balanced MBT',
-    hullColor: '#b5986f',
-    camoAccent: '#7d6647',
-    turretColor: '#a3875e',
-    maxHp: 120,
-    speed: 13.8,
-    turnSpeed: 2.35,
-    reloadSeconds: 1.05,
-    damage: 38,
-  },
-  {
-    id: 'viper',
-    name: 'Viper Recon',
-    role: 'Fast Flanker',
-    hullColor: '#5c6650',
-    camoAccent: '#394132',
-    turretColor: '#4e5844',
-    maxHp: 95,
-    speed: 17.5,
-    turnSpeed: 2.95,
-    reloadSeconds: 0.78,
-    damage: 29,
-  },
-  {
-    id: 'ironclad',
-    name: 'Ironclad Urban',
-    role: 'Heavy Armor',
-    hullColor: '#585c60',
-    camoAccent: '#36393c',
-    turretColor: '#484c50',
-    maxHp: 155,
-    speed: 11.4,
-    turnSpeed: 1.95,
-    reloadSeconds: 1.35,
-    damage: 48,
-  },
-];
+// TANK_LOADOUTS, TankLoadout, and TankLoadoutId are re-exported from ../shared/tankStats
 
 export type TankPaintId =
   | 'sand'
@@ -261,15 +163,7 @@ export function getPaintFromHex(hullHex: string): TankPaint {
   };
 }
 
-export interface BoxObstacle {
-  id: string;
-  cx: number;
-  cz: number;
-  hx: number;
-  hz: number;
-  height: number;
-  kind: 'container' | 'wall' | 'shed' | 'sandbag' | 'tower';
-}
+// BoxObstacle is re-exported from ../shared/mapData
 
 export interface RoomPlayer {
   id: string;

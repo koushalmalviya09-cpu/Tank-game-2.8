@@ -9,6 +9,17 @@ import type { IronjawMultiplayerClient } from './multiplayer';
 import { createTankRig, type TankRig } from './tank';
 import { createDesertTextures, type DesertTextures } from './textures';
 import {
+  LOCAL_RECONCILE_THRESHOLD_M,
+  clamp,
+  lerpAngle,
+  normalizeAngle,
+  resolveObstacleCollision as sharedResolveObstacleCollision,
+  stepTankMovement,
+  type TankMoveInput,
+  type V2SnapshotMessage,
+} from '../shared/movement';
+import { TANK_RADIUS, getLoadout as sharedGetLoadout } from '../shared/tankStats';
+import {
   computeEffectiveStats,
   DEFAULT_UPGRADES,
   getPaintById,
@@ -311,7 +322,6 @@ export interface IronjawEngineCallbacks {
   onRoundEnd: (results: ScoreboardEntry[]) => void;
 }
 
-const TANK_RADIUS = 2.55;
 const SHELL_SPEED = 86;
 const GRAVITY = 8.5;
 const REPAIR_COOLDOWN = 14;
@@ -327,20 +337,8 @@ const _ndc = new THREE.Vector2();
 const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -1.8);
 const _aimHit = new THREE.Vector3();
 
-function normalizeAngle(a: number): number {
-  let r = a % (Math.PI * 2);
-  if (r > Math.PI) r -= Math.PI * 2;
-  if (r < -Math.PI) r += Math.PI * 2;
-  return r;
-}
-
-function lerpAngle(a: number, b: number, t: number): number {
-  const diff = Math.atan2(Math.sin(b - a), Math.cos(b - a));
-  return normalizeAngle(a + diff * t);
-}
-
 function getLoadout(id: TankLoadoutId): TankLoadout {
-  return TANK_LOADOUTS.find((l) => l.id === id) || TANK_LOADOUTS[0];
+  return sharedGetLoadout(id);
 }
 
 export class IronjawEngine {
@@ -389,6 +387,15 @@ export class IronjawEngine {
   private teamKills: { blue: number; red: number } = { blue: 0, red: 0 };
   private localSeq = 0;
   private localSpawnEpoch = 1;
+  private v2InputSeq = 0;
+  private lastV2Input: TankMoveInput = {
+    throttle: 0,
+    steer: 0,
+    turret: 0,
+    gunPitch: 0,
+    boost: false,
+    firePressed: false,
+  };
   private roundSeconds = ROUND_SECONDS;
   private timeRemaining = ROUND_SECONDS;
   private targetKills = TARGET_KILLS;
@@ -1287,10 +1294,32 @@ export class IronjawEngine {
     this.callbacks.onPhaseChange(next);
   }
 
+  /** Estimated authoritative server time in ms. */
+  serverNow(): number {
+    return this.mp.serverNow();
+  }
+
   private pushLocalState(force = false): void {
     if (!this.inOnlineRoom || this.phase !== 'PLAYING') return;
     const self = this.tanks.get(this.selfId);
     if (!self) return;
+    if (this.mp.isNetcodeV2Active()) {
+      this.v2InputSeq += 1;
+      this.mp.sendInput(
+        {
+          seq: this.v2InputSeq,
+          t: this.mp.serverNow(),
+          throttle: this.lastV2Input.throttle,
+          steer: this.lastV2Input.steer,
+          turret: this.lastV2Input.turret,
+          gunPitch: this.lastV2Input.gunPitch,
+          firePressed: this.lastV2Input.firePressed,
+          boost: this.lastV2Input.boost === true,
+        },
+        force,
+      );
+      return;
+    }
     this.localSeq += 1;
     this.mp.sendState(
       {
@@ -1313,6 +1342,59 @@ export class IronjawEngine {
       },
       force,
     );
+  }
+
+  applyNetcodeSnapshot(snap: V2SnapshotMessage): void {
+    if (!this.mp.isNetcodeV2Active()) return;
+    if (this.phase !== 'PLAYING' || !snap || !Array.isArray(snap.players)) return;
+    const nowPerf = performance.now();
+
+    for (let i = 0; i < snap.players.length; i++) {
+      const sp = snap.players[i];
+      if (!sp || typeof sp.id !== 'string') continue;
+      if (!Number.isFinite(sp.x) || !Number.isFinite(sp.z)) continue;
+
+      if (sp.id === this.selfId) {
+        const self = this.tanks.get(this.selfId);
+        if (!self) continue;
+        const err = Math.hypot(sp.x - self.x, sp.z - self.z);
+        // Local tank keeps displaying from local movement unless server diverges by > 1 metre
+        if (err > LOCAL_RECONCILE_THRESHOLD_M) {
+          self.x = sp.x;
+          self.z = sp.z;
+        }
+        if (Number.isFinite(sp.hp)) {
+          self.hp = clamp(sp.hp, 0, self.maxHp);
+        }
+        continue;
+      }
+
+      const remote = this.tanks.get(sp.id);
+      if (!remote) continue;
+      // Remote tanks snap directly to the latest snapshot for now (smoothing comes in Phase 3)
+      const safeHeading = Number.isFinite(sp.heading) ? normalizeAngle(sp.heading) : remote.hullYaw;
+      const safeTurret = Number.isFinite(sp.turret) ? normalizeAngle(sp.turret) : remote.turretYaw;
+      const safePitch = Number.isFinite(sp.gunPitch) ? clamp(sp.gunPitch, -0.35, 0.35) : remote.pitch;
+      remote.x = sp.x;
+      remote.z = sp.z;
+      remote.targetX = sp.x;
+      remote.targetZ = sp.z;
+      remote.vx = 0;
+      remote.vz = 0;
+      remote.hullYaw = safeHeading;
+      remote.targetHullYaw = safeHeading;
+      remote.turretYaw = safeTurret;
+      remote.targetTurretYaw = safeTurret;
+      remote.pitch = safePitch;
+      remote.targetPitch = safePitch;
+      if (Number.isFinite(sp.hp)) {
+        remote.hp = clamp(sp.hp, 0, remote.maxHp);
+      }
+      remote.lastNetAt = nowPerf;
+      if (Number.isFinite(sp.lastSeq) && sp.lastSeq > remote.lastSeq) {
+        remote.lastSeq = sp.lastSeq;
+      }
+    }
   }
 
   applyRemoteTank(p: RoomPlayer): void {
@@ -1782,32 +1864,7 @@ export class IronjawEngine {
   }
 
   private resolveObstacleCollision(t: TankEntity): void {
-    const obs = this.map.obstacles;
-    for (let i = 0; i < obs.length; i++) {
-      const o = obs[i];
-      const closestX = THREE.MathUtils.clamp(t.x, o.cx - o.hx, o.cx + o.hx);
-      const closestZ = THREE.MathUtils.clamp(t.z, o.cz - o.hz, o.cz + o.hz);
-      const dx = t.x - closestX;
-      const dz = t.z - closestZ;
-      const distSq = dx * dx + dz * dz;
-      if (distSq < TANK_RADIUS * TANK_RADIUS) {
-        const dist = Math.sqrt(distSq);
-        if (dist > 0.001) {
-          const push = TANK_RADIUS - dist;
-          t.x += (dx / dist) * push;
-          t.z += (dz / dist) * push;
-        } else {
-          // Deep inside fallback: push outward along nearest axis
-          const penX = o.hx + TANK_RADIUS - Math.abs(t.x - o.cx);
-          const penZ = o.hz + TANK_RADIUS - Math.abs(t.z - o.cz);
-          if (penX < penZ) t.x += t.x >= o.cx ? penX : -penX;
-          else t.z += t.z >= o.cz ? penZ : -penZ;
-        }
-      }
-    }
-    const half = this.map.halfExtent;
-    t.x = THREE.MathUtils.clamp(t.x, -half + 2.5, half - 2.5);
-    t.z = THREE.MathUtils.clamp(t.z, -half + 2.5, half - 2.5);
+    sharedResolveObstacleCollision(t, this.map.obstacles, this.map.halfExtent, TANK_RADIUS);
   }
 
   private hasLineOfSight(ax: number, az: number, bx: number, bz: number): boolean {
@@ -1915,17 +1972,19 @@ export class IronjawEngine {
       }
 
       if (t.isRemote) {
-        // Low-latency velocity extrapolation using packet age (capped at 110ms)
-        const half = this.map.halfExtent;
-        const ageSec = Math.min(0.11, Math.max(0, (performance.now() - t.lastNetAt) / 1000));
-        const predX = THREE.MathUtils.clamp(t.targetX + t.vx * ageSec, -half + 2.5, half - 2.5);
-        const predZ = THREE.MathUtils.clamp(t.targetZ + t.vz * ageSec, -half + 2.5, half - 2.5);
-        t.x = THREE.MathUtils.damp(t.x, predX, 20, dt);
-        t.z = THREE.MathUtils.damp(t.z, predZ, 20, dt);
-        t.hullYaw = lerpAngle(t.hullYaw, t.targetHullYaw, 1 - Math.exp(-18 * dt));
-        t.turretYaw = lerpAngle(t.turretYaw, t.targetTurretYaw, 1 - Math.exp(-22 * dt));
-        t.pitch = THREE.MathUtils.damp(t.pitch, t.targetPitch, 18, dt);
-        this.resolveObstacleCollision(t);
+        if (!this.mp.isNetcodeV2Active()) {
+          // Legacy netcode: low-latency velocity extrapolation using packet age (capped at 110ms)
+          const half = this.map.halfExtent;
+          const ageSec = Math.min(0.11, Math.max(0, (performance.now() - t.lastNetAt) / 1000));
+          const predX = THREE.MathUtils.clamp(t.targetX + t.vx * ageSec, -half + 2.5, half - 2.5);
+          const predZ = THREE.MathUtils.clamp(t.targetZ + t.vz * ageSec, -half + 2.5, half - 2.5);
+          t.x = THREE.MathUtils.damp(t.x, predX, 20, dt);
+          t.z = THREE.MathUtils.damp(t.z, predZ, 20, dt);
+          t.hullYaw = lerpAngle(t.hullYaw, t.targetHullYaw, 1 - Math.exp(-18 * dt));
+          t.turretYaw = lerpAngle(t.turretYaw, t.targetTurretYaw, 1 - Math.exp(-22 * dt));
+          t.pitch = THREE.MathUtils.damp(t.pitch, t.targetPitch, 18, dt);
+          this.resolveObstacleCollision(t);
+        }
       } else if (this.phase === 'COUNTDOWN') {
         // Hold spawn positions cleanly during the 3-2-1 countdown
         t.vx = 0;
@@ -2003,59 +2062,61 @@ export class IronjawEngine {
           this.aimScreenY = (1 - this.cursorNdcY) * 0.5;
         }
 
-        // Camera-relative directional driving (feels natural & NEVER inverted even after rotating!)
+        // Camera-relative directional driving converted to shared world-space move input
         const cfX = Math.sin(moveRefYaw);
         const cfZ = Math.cos(moveRefYaw);
         const crX = -Math.cos(moveRefYaw);
         const crZ = Math.sin(moveRefYaw);
-        const inputMag = Math.min(1, Math.hypot(inX, inY));
+        const rawWorldX = cfX * inY + crX * inX;
+        const rawWorldZ = cfZ * inY + crZ * inX;
+        const rawMag = Math.hypot(rawWorldX, rawWorldZ);
+        const normScale = rawMag > 1 ? 1 / rawMag : 1;
+        const worldSteer = clamp(rawWorldX * normScale, -1, 1);
+        const worldThrottle = clamp(rawWorldZ * normScale, -1, 1);
 
         const wantBoost = this.touchBoost || this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
-        if (wantBoost && t.boostEnergy > 0.06 && inputMag > 0.08) {
-          t.boostActive = true;
-          t.boostEnergy = Math.max(0, t.boostEnergy - dt * 0.4);
-        } else {
-          t.boostActive = false;
-          t.boostEnergy = Math.min(1, t.boostEnergy + dt * 0.25);
-        }
+        const firePressed = this.mouseDown || this.touchFire || this.keys.has('Space');
 
-        let targetVx = 0;
-        let targetVz = 0;
-        if (inputMag > 0.06) {
-          const wantX = cfX * inY + crX * inX;
-          const wantZ = cfZ * inY + crZ * inX;
-          const wantYaw = Math.atan2(wantX, wantZ);
-          const diff = normalizeAngle(wantYaw - t.hullYaw);
+        this.lastV2Input = {
+          throttle: worldThrottle,
+          steer: worldSteer,
+          turret: this.aimYaw,
+          gunPitch: this.aimPitch,
+          boost: wantBoost,
+          firePressed,
+        };
 
-          const agileTurn = t.effStats.turnSpeed * (t.boostActive ? 2.45 : 2.15);
-          let driveSign = 1;
-          let turnTargetYaw = wantYaw;
+        const moveState = {
+          x: t.x,
+          z: t.z,
+          vx: t.vx,
+          vz: t.vz,
+          heading: t.hullYaw,
+          turret: t.turretYaw,
+          gunPitch: t.pitch,
+          boostEnergy: t.boostEnergy,
+          boostActive: t.boostActive,
+        };
+        stepTankMovement(
+          moveState,
+          this.lastV2Input,
+          t.effStats,
+          this.map.obstacles,
+          this.map.halfExtent,
+          dt,
+          TANK_RADIUS,
+        );
+        t.x = moveState.x;
+        t.z = moveState.z;
+        t.vx = moveState.vx;
+        t.vz = moveState.vz;
+        t.hullYaw = moveState.heading;
+        t.turretYaw = moveState.turret;
+        t.pitch = moveState.gunPitch;
+        t.boostEnergy = moveState.boostEnergy;
+        t.boostActive = moveState.boostActive;
 
-          // Smart reverse when pushing back behind the hull (instant peek-and-back-up behind cover!)
-          if (Math.abs(diff) > Math.PI * 0.62) {
-            driveSign = -1;
-            turnTargetYaw = wantYaw + Math.PI;
-          }
-
-          t.hullYaw = lerpAngle(t.hullYaw, turnTargetYaw, 1 - Math.exp(-agileTurn * dt));
-          const alignFactor = Math.max(0.45, Math.abs(Math.cos(diff)));
-          const maxSp = t.effStats.speed * (t.boostActive ? 1.58 : 1.0) * inputMag * alignFactor;
-          targetVx = Math.sin(t.hullYaw) * driveSign * maxSp;
-          targetVz = Math.cos(t.hullYaw) * driveSign * maxSp;
-        }
-
-        const accelRate = t.boostActive ? 13.8 : 9.8;
-        t.vx = THREE.MathUtils.damp(t.vx, targetVx, accelRate, dt);
-        t.vz = THREE.MathUtils.damp(t.vz, targetVz, accelRate, dt);
-        t.x += t.vx * dt;
-        t.z += t.vz * dt;
-        this.resolveObstacleCollision(t);
-
-        // Crisp, responsive turret tracking
-        t.turretYaw = lerpAngle(t.turretYaw, this.aimYaw, 1 - Math.exp(-18 * dt));
-        t.pitch = THREE.MathUtils.damp(t.pitch, this.aimPitch, 14, dt);
-
-        if (this.mouseDown || this.touchFire || this.keys.has('Space')) {
+        if (firePressed) {
           this.fireTank(t);
         }
 

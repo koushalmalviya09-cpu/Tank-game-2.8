@@ -12,6 +12,19 @@ import {
   type VoiceChannel,
   type VoicePeerState,
 } from './types';
+import {
+  INPUT_SEND_HZ,
+  type V2InputMessage,
+  type V2SnapshotMessage,
+} from '../shared/movement';
+
+// Feature flag: default OFF. Set VITE_NETCODE_V2=1 (and server NETCODE_V2=1) to enable.
+export const NETCODE_V2: boolean =
+  import.meta.env?.VITE_NETCODE_V2 === '1' || import.meta.env?.VITE_NETCODE_V2 === 'true';
+
+const INPUT_MIN_INTERVAL_MS = 1000 / INPUT_SEND_HZ;
+const CLOCK_SYNC_SAMPLES = 8;
+const CLOCK_SYNC_INTERVAL_MS = 200;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -101,6 +114,7 @@ export interface IronjawMultiplayerHandlers {
     meta?: { mode?: MatchMode; teamKills?: { blue: number; red: number }; winningTeam?: TeamId | null },
   ) => void;
   onTankState?: (player: RoomPlayer) => void;
+  onSnap?: (snap: V2SnapshotMessage) => void;
   onPlayerLeft?: (id: string) => void;
   onShellFire?: (shell: RemoteShellEvent) => void;
   onTankHit?: (payload: { fromId: string; damage: number; fromX: number; fromZ: number }) => void;
@@ -129,6 +143,7 @@ export class IronjawMultiplayerClient {
   private id: string | null = null;
   private roomCode: string | null = null;
   private lastSendMs = 0;
+  private lastInputSendMs = 0;
   private queue: string[] = [];
   private closed = false;
   private customServerUrl: string = getSavedServerUrl();
@@ -140,6 +155,10 @@ export class IronjawMultiplayerClient {
   };
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private clockSyncTimer: ReturnType<typeof setInterval> | null = null;
+  private clockSamples: Array<{ rtt: number; offset: number }> = [];
+  private clockOffsetMs = 0;
+  private hasClockSync = false;
   private reconnectAttempts = 0;
 
   constructor(handlers: IronjawMultiplayerHandlers) {
@@ -152,6 +171,19 @@ export class IronjawMultiplayerClient {
 
   getRoomCode(): string | null {
     return this.roomCode;
+  }
+
+  /** Estimated authoritative server time in ms (wall clock + RTT-compensated offset). */
+  serverNow(): number {
+    return Date.now() + this.clockOffsetMs;
+  }
+
+  getClockOffsetMs(): number {
+    return this.clockOffsetMs;
+  }
+
+  isNetcodeV2Active(): boolean {
+    return NETCODE_V2;
   }
 
   getServerUrl(): string {
@@ -224,16 +256,39 @@ export class IronjawMultiplayerClient {
 
   private startPingLoop(): void {
     this.stopPingLoop();
+    this.clockSamples = [];
+    this.hasClockSync = false;
+    let burstCount = 0;
+
     const sendPing = () => {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
+        this.ws.send(JSON.stringify({ type: 'ping', t: Date.now() }));
       }
     };
+
+    // Initial 8-sample burst every 200ms for accurate lowest-RTT clock offset estimation
     sendPing();
+    burstCount += 1;
+    this.clockSyncTimer = setInterval(() => {
+      if (burstCount >= CLOCK_SYNC_SAMPLES) {
+        if (this.clockSyncTimer) {
+          clearInterval(this.clockSyncTimer);
+          this.clockSyncTimer = null;
+        }
+        return;
+      }
+      sendPing();
+      burstCount += 1;
+    }, CLOCK_SYNC_INTERVAL_MS);
+
     this.pingTimer = setInterval(sendPing, 3000);
   }
 
   private stopPingLoop(): void {
+    if (this.clockSyncTimer) {
+      clearInterval(this.clockSyncTimer);
+      this.clockSyncTimer = null;
+    }
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -306,8 +361,28 @@ export class IronjawMultiplayerClient {
         case 'pong': {
           const sent = Number(data.t);
           if (Number.isFinite(sent) && sent > 0) {
-            const rtt = Math.max(1, Math.min(999, Math.round(performance.now() - sent)));
+            const recv = Date.now();
+            const rttRaw = recv - sent;
+            const rtt = Math.max(1, Math.min(999, Math.round(rttRaw)));
             this.handlers.onPing?.(rtt);
+
+            const serverTime = Number(data.serverTime);
+            if (Number.isFinite(serverTime) && serverTime > 0 && rttRaw >= 0 && rttRaw < 2000) {
+              const sampleOffset = serverTime - (sent + rttRaw * 0.5);
+              if (this.clockSamples.length < CLOCK_SYNC_SAMPLES) {
+                this.clockSamples.push({ rtt: rttRaw, offset: sampleOffset });
+                // Pick the sample with the lowest round-trip time during the initial 8-ping burst
+                let best = this.clockSamples[0];
+                for (let i = 1; i < this.clockSamples.length; i++) {
+                  if (this.clockSamples[i].rtt < best.rtt) best = this.clockSamples[i];
+                }
+                this.clockOffsetMs = best.offset;
+                this.hasClockSync = true;
+              } else if (this.hasClockSync) {
+                // Smooth later estimates to resist RTT jitter
+                this.clockOffsetMs = this.clockOffsetMs * 0.8 + sampleOffset * 0.2;
+              }
+            }
           }
           break;
         }
@@ -364,6 +439,11 @@ export class IronjawMultiplayerClient {
           break;
         case 'tank:state':
           if (data.player) this.handlers.onTankState?.(data.player as RoomPlayer);
+          break;
+        case 'snap':
+          if (NETCODE_V2 && Array.isArray(data.players)) {
+            this.handlers.onSnap?.(data as unknown as V2SnapshotMessage);
+          }
           break;
         case 'player:left':
           if (typeof data.id === 'string') this.handlers.onPlayerLeft?.(data.id);
@@ -564,6 +644,28 @@ export class IronjawMultiplayerClient {
         score: state.score,
         seq: state.seq,
         spawnEpoch: state.spawnEpoch,
+      }),
+    );
+  }
+
+  sendInput(input: Omit<V2InputMessage, 'type'>, force = false): void {
+    if (!NETCODE_V2) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.roomCode) return;
+    const now = performance.now();
+    // 30 Hz authoritative input stream
+    if (!force && now - this.lastInputSendMs < INPUT_MIN_INTERVAL_MS) return;
+    this.lastInputSendMs = now;
+    this.ws.send(
+      JSON.stringify({
+        type: 'input',
+        seq: input.seq,
+        t: Math.round(input.t),
+        throttle: round2(Math.max(-1, Math.min(1, input.throttle))),
+        steer: round2(Math.max(-1, Math.min(1, input.steer))),
+        turret: round2(input.turret),
+        gunPitch: round2(Math.max(-0.35, Math.min(0.35, input.gunPitch))),
+        firePressed: Boolean(input.firePressed),
+        boost: Boolean(input.boost),
       }),
     );
   }

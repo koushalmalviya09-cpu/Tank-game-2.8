@@ -645,6 +645,9 @@ export default function App() {
         setPingMs(rtt);
         engineRef.current?.setPingMs(rtt);
       },
+      onSnap: (snap) => {
+        engineRef.current?.applyNetcodeSnapshot(snap);
+      },
       onRoomState: (nextRoom) => {
         // Track monotonic settingsVersion per room so stale packets never revert map/mode
         if (nextRoom.code !== lastRoomCodeRef.current) {

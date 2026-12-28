@@ -3,30 +3,17 @@ import type { DesertAssetBundle } from '../assets/desertAssets';
 import type { DesertTextures } from './textures';
 import type { BoxObstacle, GraphicsQuality, MapId } from './types';
 
-export const MAP_HALF_EXTENT = 120; // Default 240x240 battlefield
-export const VALLEY_HALF_EXTENT = 600; // Expansive 1200x1200 mega theater
+import {
+  DESERT_SPAWN_SLOTS,
+  MAP_HALF_EXTENT,
+  VALLEY_HALF_EXTENT,
+  VALLEY_SPAWN_SLOTS,
+  getMapData,
+} from '../shared/mapData';
 
-export const DEFAULT_SPAWN_POINTS: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -82, z: -64, yaw: Math.PI * 0.25 },
-  { x: 82, z: 64, yaw: -Math.PI * 0.75 },
-  { x: 82, z: -64, yaw: -Math.PI * 0.25 },
-  { x: -82, z: 64, yaw: Math.PI * 0.75 },
-  { x: 0, z: -92, yaw: 0 },
-  { x: 0, z: 92, yaw: Math.PI },
-  { x: -92, z: 0, yaw: Math.PI * 0.5 },
-  { x: 92, z: 0, yaw: -Math.PI * 0.5 },
-];
-
-export const VALLEY_SPAWN_POINTS: Array<{ x: number; z: number; yaw: number }> = [
-  { x: -135, z: -85, yaw: Math.PI * 0.3 },
-  { x: 135, z: 75, yaw: -Math.PI * 0.7 },
-  { x: 135, z: -85, yaw: -Math.PI * 0.3 },
-  { x: -135, z: 75, yaw: Math.PI * 0.7 },
-  { x: 0, z: -175, yaw: 0 },
-  { x: 0, z: 215, yaw: Math.PI },
-  { x: -210, z: 0, yaw: Math.PI * 0.5 },
-  { x: 210, z: 0, yaw: -Math.PI * 0.5 },
-];
+export { MAP_HALF_EXTENT, VALLEY_HALF_EXTENT };
+export const DEFAULT_SPAWN_POINTS = DESERT_SPAWN_SLOTS;
+export const VALLEY_SPAWN_POINTS = VALLEY_SPAWN_SLOTS;
 
 export interface CrateSpot {
   kind: 'repair' | 'overcharge' | 'fuel';
@@ -1823,7 +1810,7 @@ roughnessFactor = mix(roughnessFactor, rRough, dMask);`,
     spawnPoints: DEFAULT_SPAWN_POINTS,
     crateSpots: DEFAULT_CRATE_SPOTS,
     group,
-    obstacles,
+    obstacles: getMapData('desert').obstacles,
     skyUniforms,
     radarDish,
     rotatingProps: [],
@@ -2548,7 +2535,7 @@ export function createAlpineFrostbaseMap(textures: DesertTextures): BattleMap {
     spawnPoints: ALPINE_SPAWN_POINTS,
     crateSpots: ALPINE_CRATE_SPOTS,
     group,
-    obstacles,
+    obstacles: getMapData('alpine').obstacles,
     skyUniforms,
     radarDish,
     rotatingProps: [],
@@ -3742,7 +3729,7 @@ export function createRedlineValleyMap(textures: DesertTextures): BattleMap {
     spawnPoints: VALLEY_SPAWN_POINTS,
     crateSpots: VALLEY_CRATE_SPOTS,
     group,
-    obstacles,
+    obstacles: getMapData('valley').obstacles,
     skyUniforms,
     radarDish,
     rotatingProps,

@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { countObjectTriangles, findNodeByTrimmedName } from '../assets/playerTankLoader';
+
+export interface AvcAttachResult {
+  attached: boolean;
+  triangles: number;
+  cannonPivot: { x: number; y: number; z: number } | null;
+  missingNodes: string[];
+}
 
 export interface TankRig {
   root: THREE.Group;
@@ -14,9 +21,11 @@ export interface TankRig {
   muzzleFlash: THREE.Mesh;
   muzzleRing: THREE.Mesh;
   muzzleAnchor: THREE.Object3D;
+  missileAnchor: THREE.Object3D;
   roadWheels: THREE.Mesh[];
   labelSprite: THREE.Sprite;
   updateTracks: (deltaDist: number) => void;
+  spinWheels: (angleDelta: number) => void;
   setBoostVisual: (intensity: number, elapsed: number) => void;
   setMuzzleBlast: (progress: number) => void;
   updateEnemyHud: (
@@ -33,8 +42,8 @@ export interface TankRig {
   setAllyHighlight: (isAlly: boolean, teamColor?: number) => void;
   setShieldActive: (active: boolean) => void;
   setPalette: (hullHex: string, camoHex: string, turretHex: string) => void;
-  attachQuaterniusModel: (gltf: GLTF, castShadow: boolean) => boolean;
-  detachQuaterniusModel: () => void;
+  attachAvcModel: (gltf: GLTF, castShadow: boolean) => AvcAttachResult;
+  detachAvcModel: () => void;
   setShadowEnabled: (castShadow: boolean) => void;
   dispose: () => void;
 }
@@ -563,6 +572,11 @@ export function createTankRig(
   muzzleAnchor.position.set(0, 0, 3.96);
   barrelGroup.add(muzzleAnchor);
 
+  // Reserved spawn point for future anti-tank missiles (no missiles spawned yet)
+  const missileAnchor = new THREE.Object3D();
+  missileAnchor.position.set(0.6, 0.9, 0.4);
+  turretBody.add(missileAnchor);
+
   // 5. Soft Grounded Contact Shadow
   const shadowPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(5.9, 7.6),
@@ -692,6 +706,9 @@ export function createTankRig(
       }
     }
     tailMat.color.setHex(active ? 0x38bdf8 : 0xff4c29);
+    for (let i = 0; i < avcTailMats.length; i++) {
+      avcTailMats[i].color.setHex(active ? 0x38bdf8 : 0xff4c29);
+    }
   };
 
   const setMuzzleBlast = (progress: number) => {
@@ -744,7 +761,7 @@ export function createTankRig(
     }
   };
 
-  // Track procedural visual parts so Quaternius GLB can swap in/out on Desert only
+  // Track procedural visual parts so avc_mk1.glb can swap in/out with full procedural fallback
   const proceduralParts: THREE.Object3D[] = [];
   const boostFlameSet = new Set<THREE.Object3D>(boostFlames);
   const keepAlways = new Set<THREE.Object3D>([
@@ -752,6 +769,7 @@ export function createTankRig(
     muzzleFlash,
     muzzleRing,
     muzzleAnchor,
+    missileAnchor,
     gunPivot,
     barrelGroup,
     hullBody,
@@ -775,6 +793,7 @@ export function createTankRig(
   const defaultMuzzleAnchorPos = muzzleAnchor.position.clone();
   const defaultMuzzleFlashPos = muzzleFlash.position.clone();
   const defaultMuzzleRingPos = muzzleRing.position.clone();
+  const defaultMissileAnchorPos = missileAnchor.position.clone();
   const defaultLabelY = labelSprite.position.y;
   const proceduralShadowMeshes: THREE.Mesh[] = [];
   root.traverse((obj) => {
@@ -783,72 +802,134 @@ export function createTankRig(
     }
   });
 
+  type AvcMatRole = 'hull' | 'turret' | 'camo' | 'wheel' | 'headlight' | 'taillight' | 'lens' | 'dark';
   let activeHullHex = hullHex;
   let activeCamoHex = camoHex;
   let activeTurretHex = turretHex;
-  let customHullGroup: THREE.Group | null = null;
-  let customTurretGroup: THREE.Group | null = null;
-  let customGunGroup: THREE.Group | null = null;
-  let customShadowMeshes: THREE.Mesh[] = [];
-  let customMaterials: Array<{
-    mat: THREE.MeshStandardMaterial;
-    role: 'hull' | 'hullLight' | 'turret' | 'turretLight' | 'camo' | 'detail' | 'wheel';
-  }> = [];
+  let avcHullGroup: THREE.Group | null = null;
+  let avcTurretGroup: THREE.Group | null = null;
+  let avcGunGroup: THREE.Group | null = null;
+  let avcRocketsGroup: THREE.Group | null = null;
+  let avcWheels: THREE.Object3D[] = [];
+  let avcShadowMeshes: THREE.Mesh[] = [];
+  let avcMaterials: Array<{ mat: THREE.Material; role: AvcMatRole }> = [];
+  let avcTailMats: THREE.MeshBasicMaterial[] = [];
 
-  const applyCustomPalette = (hHex: string, cHex: string, tHex: string) => {
+  const applyAvcPalette = (hHex: string, cHex: string, tHex: string) => {
     const hCol = new THREE.Color(hHex);
-    const hLight = hCol.clone().offsetHSL(0, -0.04, 0.08);
     const tCol = new THREE.Color(tHex);
-    const tLight = tCol.clone().offsetHSL(0, -0.04, 0.08);
     const cCol = new THREE.Color(cHex);
-    const detailCol = new THREE.Color(cHex).lerp(new THREE.Color(0x26292e), 0.55);
-    const wheelCol = new THREE.Color(0x363a40);
-    for (const entry of customMaterials) {
+    const wheelCol = new THREE.Color(0x282c31);
+    for (const entry of avcMaterials) {
+      if (!(entry.mat instanceof THREE.MeshStandardMaterial)) continue;
       if (entry.role === 'hull') entry.mat.color.copy(hCol);
-      else if (entry.role === 'hullLight') entry.mat.color.copy(hLight);
       else if (entry.role === 'turret') entry.mat.color.copy(tCol);
-      else if (entry.role === 'turretLight') entry.mat.color.copy(tLight);
       else if (entry.role === 'camo') entry.mat.color.copy(cCol);
-      else if (entry.role === 'detail') entry.mat.color.copy(detailCol);
-      else entry.mat.color.copy(wheelCol);
+      else if (entry.role === 'wheel') entry.mat.color.copy(wheelCol);
     }
   };
 
-  const classifyMaterial = (
-    name: string,
-    isTurretPart: boolean,
-  ): 'hull' | 'hullLight' | 'turret' | 'turretLight' | 'camo' | 'detail' | 'wheel' => {
-    if (/wheel/i.test(name)) return 'wheel';
-    if (/detail/i.test(name)) return 'detail';
-    if (/dark/i.test(name)) return 'camo';
-    if (/light/i.test(name)) return isTurretPart ? 'turretLight' : 'hullLight';
-    return isTurretPart ? 'turret' : 'hull';
+  const cloneAvcMaterials = (
+    rootObj: THREE.Object3D,
+    primaryRole: AvcMatRole,
+    castShadow: boolean,
+    exclude?: Set<THREE.Object3D>,
+  ) => {
+    const visit = (obj: THREE.Object3D) => {
+      if (exclude && exclude.has(obj)) return;
+      if (obj instanceof THREE.Mesh) {
+        obj.castShadow = castShadow;
+        obj.receiveShadow = true;
+        avcShadowMeshes.push(obj);
+      const srcMats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      const nextMats = srcMats.map((m) => {
+        const name = (m.name || '').trim().toLowerCase();
+        if (name.includes('front-lights-glass')) {
+          const hm = new THREE.MeshBasicMaterial({ color: 0xfff4d6 });
+          avcMaterials.push({ mat: hm, role: 'headlight' });
+          return hm;
+        }
+        if (name.includes('back-lights-glass')) {
+          const tm = new THREE.MeshBasicMaterial({ color: 0xff4c29 });
+          avcMaterials.push({ mat: tm, role: 'taillight' });
+          avcTailMats.push(tm);
+          return tm;
+        }
+        if (name.includes('lens')) {
+          const lm = new THREE.MeshStandardMaterial({
+            color: 0x38bdf8,
+            emissive: 0x0ea5e9,
+            emissiveIntensity: 0.45,
+            roughness: 0.12,
+            metalness: 0.35,
+          });
+          avcMaterials.push({ mat: lm, role: 'lens' });
+          return lm;
+        }
+        if (name.includes('light')) {
+          const dm = new THREE.MeshStandardMaterial({
+            color: 0x1d2228,
+            roughness: 0.55,
+            metalness: 0.65,
+          });
+          avcMaterials.push({ mat: dm, role: 'dark' });
+          return dm;
+        }
+        const cm =
+          m instanceof THREE.MeshStandardMaterial
+            ? m.clone()
+            : new THREE.MeshStandardMaterial({ color: 0x8a8f96 });
+        if (primaryRole === 'wheel') {
+          cm.roughness = 0.84;
+          cm.metalness = 0.22;
+        } else if (primaryRole === 'camo') {
+          cm.roughness = 0.54;
+          cm.metalness = 0.36;
+        } else {
+          cm.roughness = 0.46;
+          cm.metalness = 0.44;
+        }
+        avcMaterials.push({ mat: cm, role: primaryRole });
+        return cm;
+      });
+        obj.material = Array.isArray(obj.material) ? nextMats : nextMats[0];
+      }
+      for (const child of obj.children) visit(child);
+    };
+    visit(rootObj);
   };
 
-  const detachQuaterniusModel = () => {
-    if (customHullGroup) {
-      hullBody.remove(customHullGroup);
-      customHullGroup = null;
+  const detachAvcModel = () => {
+    if (avcHullGroup) {
+      hullBody.remove(avcHullGroup);
+      avcHullGroup = null;
     }
-    if (customTurretGroup) {
-      turretBody.remove(customTurretGroup);
-      customTurretGroup = null;
+    if (avcTurretGroup) {
+      turretBody.remove(avcTurretGroup);
+      avcTurretGroup = null;
     }
-    if (customGunGroup) {
-      barrelGroup.remove(customGunGroup);
-      customGunGroup = null;
+    if (avcGunGroup) {
+      barrelGroup.remove(avcGunGroup);
+      avcGunGroup = null;
     }
-    for (const entry of customMaterials) {
+    if (avcRocketsGroup) {
+      turretBody.remove(avcRocketsGroup);
+      avcRocketsGroup = null;
+    }
+    for (const entry of avcMaterials) {
       entry.mat.dispose();
     }
-    customMaterials = [];
-    customShadowMeshes = [];
+    avcMaterials = [];
+    avcTailMats = [];
+    avcWheels = [];
+    avcShadowMeshes = [];
 
     turret.position.copy(defaultTurretPos);
     gunPivot.position.copy(defaultGunPivotPos);
     muzzleAnchor.position.copy(defaultMuzzleAnchorPos);
     muzzleFlash.position.copy(defaultMuzzleFlashPos);
     muzzleRing.position.copy(defaultMuzzleRingPos);
+    missileAnchor.position.copy(defaultMissileAnchorPos);
     labelSprite.position.y = defaultLabelY;
 
     for (const part of proceduralParts) {
@@ -856,145 +937,130 @@ export function createTankRig(
     }
   };
 
-  const attachQuaterniusModel = (gltf: GLTF, shouldCastShadow: boolean): boolean => {
-    detachQuaterniusModel();
+  const attachAvcModel = (gltf: GLTF, shouldCastShadow: boolean): AvcAttachResult => {
+    detachAvcModel();
 
-    const cloned = SkeletonUtils.clone(gltf.scene) as THREE.Group;
-    cloned.updateMatrixWorld(true);
+    const cloned = gltf.scene.clone(true);
+    const missingNodes: string[] = [];
 
-    const turretNode = cloned.getObjectByName('Tank_Turret');
-    const gunNode = cloned.getObjectByName('Tank_Gun');
-    const bodyNode = cloned.getObjectByName('Tank_body');
-    if (!turretNode || !gunNode || !bodyNode) {
-      return false;
+    const hullNode = findNodeByTrimmedName(cloned, 'AVC Mk1');
+    const turretNode = findNodeByTrimmedName(cloned, 'Turret');
+    const cannonNode = findNodeByTrimmedName(cloned, 'Cannon');
+    const rocketsNode = findNodeByTrimmedName(cloned, 'anti tank rockets');
+
+    if (!hullNode) missingNodes.push('AVC Mk1');
+    if (!turretNode) missingNodes.push('Turret');
+    if (!cannonNode) missingNodes.push('Cannon');
+    if (!rocketsNode) missingNodes.push('anti tank rockets');
+
+    if (!hullNode || !turretNode || !cannonNode) {
+      return { attached: false, triangles: 0, cannonPivot: null, missingNodes };
     }
 
-    // Orient Quaternius model (-X forward) to match Tank Rush rig (+Z forward)
+    const totalTris = countObjectTriangles(cloned);
+
+    // Orient AVC Mk1 (-Z world front after its root Rz(pi)*S(-1,-1,-1)) to Tank Rush (+Z front).
+    // Combined root transform maps local (x, y, z) -> (-x, y + 0.1841, z).
     const orientationWrap = new THREE.Group();
-    orientationWrap.rotation.y = Math.PI / 2;
+    orientationWrap.rotation.y = Math.PI;
     orientationWrap.add(cloned);
     orientationWrap.updateMatrixWorld(true);
 
-    // Measure hull+tracks bounding box to scale to procedural tank footprint (~5.6 units long)
+    // Measure hull + wheels bounds (excluding turret/gun/rockets) to scale to procedural tank length (~5.65)
     const hullBox = new THREE.Box3();
-    for (const partName of ['Tank_body', 'TrackMesh.R', 'TrackMesh.L']) {
-      const obj = cloned.getObjectByName(partName);
-      if (obj) hullBox.expandByObject(obj);
+    const wheelNodes: THREE.Object3D[] = [];
+    for (const child of hullNode.children) {
+      if (child === turretNode) continue;
+      if (/^wheel/i.test(child.name.trim())) {
+        wheelNodes.push(child);
+      }
+      hullBox.expandByObject(child);
+    }
+    // Also include hull mesh itself via its own geometry box transformed into orientationWrap
+    if (hullNode instanceof THREE.Mesh && hullNode.geometry) {
+      hullNode.geometry.computeBoundingBox();
+      if (hullNode.geometry.boundingBox) {
+        hullBox.union(hullNode.geometry.boundingBox.clone().applyMatrix4(hullNode.matrixWorld));
+      }
     }
     if (hullBox.isEmpty()) hullBox.expandByObject(orientationWrap);
+
     const hullSize = hullBox.getSize(new THREE.Vector3());
     const hullLength = Math.max(hullSize.z, 0.001);
     const scale = 5.65 / hullLength;
-
     const hullCenter = hullBox.getCenter(new THREE.Vector3());
-    // Compute turret & gun world positions in orientationWrap space BEFORE detaching them
-    const turretWorldPos = new THREE.Vector3();
-    turretNode.getWorldPosition(turretWorldPos);
-    const gunWorldPos = new THREE.Vector3();
-    gunNode.getWorldPosition(gunWorldPos);
+    const hullMinY = hullBox.min.y;
 
-    // Transform helper: orientationWrap local -> scaled & centered hull rig coordinates
-    const toRigSpace = (p: THREE.Vector3) =>
+    const toRig = (worldPt: THREE.Vector3) =>
       new THREE.Vector3(
-        (p.x - hullCenter.x) * scale,
-        (p.y - hullBox.min.y) * scale,
-        (p.z - hullCenter.z) * scale,
+        (worldPt.x - hullCenter.x) * scale,
+        (worldPt.y - hullMinY) * scale,
+        (worldPt.z - hullCenter.z) * scale,
       );
 
-    const turretRigPos = toRigSpace(turretWorldPos);
-    const gunRigPos = toRigSpace(gunWorldPos);
+    // Capture exact world pivot positions BEFORE detaching sibling/child nodes
+    const turretWorld = new THREE.Vector3();
+    turretNode.getWorldPosition(turretWorld);
+    const cannonWorld = new THREE.Vector3();
+    cannonNode.getWorldPosition(cannonWorld);
+    const rocketsWorld = new THREE.Vector3();
+    if (rocketsNode) rocketsNode.getWorldPosition(rocketsWorld);
 
-    // Helper to wrap an extracted sibling node cleanly preserving its world rotation
-    const extractToPivot = (node: THREE.Object3D, isTurretPart: boolean): THREE.Group => {
-      const worldQuat = new THREE.Quaternion();
-      const worldScale = new THREE.Vector3();
-      node.getWorldQuaternion(worldQuat);
-      node.getWorldScale(worldScale);
-      node.parent?.remove(node);
+    const turretRigPos = toRig(turretWorld);
+    const cannonRigPos = toRig(cannonWorld);
+    const rocketsRigPos = rocketsNode ? toRig(rocketsWorld) : null;
+
+    // Detach Turret, Cannon, and anti tank rockets from hull before mounting hull
+    cannonNode.parent?.remove(cannonNode);
+    if (rocketsNode) rocketsNode.parent?.remove(rocketsNode);
+    turretNode.parent?.remove(turretNode);
+
+    // Wrapper matching orientationWrap * hullNode rotation/scale: local (x,y,z) -> (-x*s, y*s, z*s)
+    const wrapPart = (node: THREE.Object3D, role: AvcMatRole): THREE.Group => {
       node.position.set(0, 0, 0);
-      node.quaternion.copy(worldQuat);
-      node.scale.copy(worldScale).multiplyScalar(scale);
-
-      const wrapper = new THREE.Group();
-      wrapper.add(node);
-      wrapper.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.castShadow = shouldCastShadow;
-          obj.receiveShadow = true;
-          customShadowMeshes.push(obj);
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          const clonedMats = mats.map((m) => {
-            if (m instanceof THREE.MeshStandardMaterial) {
-              const cm = m.clone();
-              cm.roughness = 0.48;
-              cm.metalness = 0.42;
-              customMaterials.push({ mat: cm, role: classifyMaterial(m.name || '', isTurretPart) });
-              return cm;
-            }
-            return m.clone();
-          });
-          obj.material = Array.isArray(obj.material) ? clonedMats : clonedMats[0];
-        }
-      });
-      return wrapper;
+      const wrap = new THREE.Group();
+      wrap.scale.set(-scale, scale, scale);
+      wrap.add(node);
+      cloneAvcMaterials(wrap, role, shouldCastShadow);
+      return wrap;
     };
 
-    // Extract Tank_Turret (Y rotation) and Tank_Gun (X elevation) BEFORE mounting hull
-    customTurretGroup = extractToPivot(turretNode, true);
-    customGunGroup = extractToPivot(gunNode, true);
-
-    // Configure remaining hull/tracks/armature
+    // Mount hull & wheels
     orientationWrap.scale.setScalar(scale);
-    orientationWrap.position.set(
-      -hullCenter.x * scale,
-      -hullBox.min.y * scale,
-      -hullCenter.z * scale,
-    );
-    orientationWrap.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.castShadow = shouldCastShadow;
-        obj.receiveShadow = true;
-        customShadowMeshes.push(obj);
-        if (obj instanceof THREE.SkinnedMesh) {
-          obj.frustumCulled = false;
-        }
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        const clonedMats = mats.map((m) => {
-          if (m instanceof THREE.MeshStandardMaterial) {
-            const cm = m.clone();
-            cm.roughness = 0.52;
-            cm.metalness = 0.38;
-            customMaterials.push({ mat: cm, role: classifyMaterial(m.name || '', false) });
-            return cm;
-          }
-          return m.clone();
-        });
-        obj.material = Array.isArray(obj.material) ? clonedMats : clonedMats[0];
-      }
-    });
+    orientationWrap.position.set(-hullCenter.x * scale, -hullMinY * scale, -hullCenter.z * scale);
+    // Color hull first (skipping wheel subtrees), then color each wheel as rubber/dark gunmetal
+    const wheelSet = new Set<THREE.Object3D>(wheelNodes);
+    cloneAvcMaterials(hullNode, 'hull', shouldCastShadow, wheelSet);
+    for (const w of wheelNodes) {
+      cloneAvcMaterials(w, 'wheel', shouldCastShadow);
+      avcWheels.push(w);
+    }
 
-    customHullGroup = new THREE.Group();
-    customHullGroup.add(orientationWrap);
-    hullBody.add(customHullGroup);
+    avcHullGroup = new THREE.Group();
+    avcHullGroup.add(orientationWrap);
+    hullBody.add(avcHullGroup);
 
-    // Reparent turret and gun cleanly onto existing TankRig pivots so yaw/pitch/recoil work identically
+    // Mount Turret (rotates on Y via TankRig.turret)
     turret.position.copy(turretRigPos);
-    turretBody.add(customTurretGroup);
+    avcTurretGroup = wrapPart(turretNode, 'turret');
+    turretBody.add(avcTurretGroup);
 
-    gunPivot.position.set(
-      gunRigPos.x - turretRigPos.x,
-      gunRigPos.y - turretRigPos.y,
-      gunRigPos.z - turretRigPos.z,
-    );
-    barrelGroup.add(customGunGroup);
-    customGunGroup.updateMatrixWorld(true);
+    // Mount Cannon (elevates on X via gunPivot, recoils along Z via barrelGroup)
+    const cannonPivot = {
+      x: Number((cannonRigPos.x - turretRigPos.x).toFixed(4)),
+      y: Number((cannonRigPos.y - turretRigPos.y).toFixed(4)),
+      z: Number((cannonRigPos.z - turretRigPos.z).toFixed(4)),
+    };
+    gunPivot.position.set(cannonPivot.x, cannonPivot.y, cannonPivot.z);
+    avcGunGroup = wrapPart(cannonNode, 'turret');
+    barrelGroup.add(avcGunGroup);
 
-    // Measure gun length along local +Z so muzzle flash/ring/anchor sit right at the tip
-    customGunGroup.updateMatrixWorld(true);
-    const invGunWorld = new THREE.Matrix4().copy(customGunGroup.matrixWorld).invert();
-    const tmpBox = new THREE.Box3();
-    customGunGroup.traverse((o) => {
-      if (o instanceof THREE.Mesh) {
+    // Align muzzleAnchor, muzzleFlash, and muzzleRing to the exact Cannon barrel tip
+    root.updateMatrixWorld(true);
+    const invGunWorld = new THREE.Matrix4().copy(avcGunGroup.matrixWorld).invert();
+    const gunBox = new THREE.Box3();
+    avcGunGroup.traverse((o) => {
+      if (o instanceof THREE.Mesh && o.geometry) {
         o.geometry.computeBoundingBox();
         if (o.geometry.boundingBox) {
           const b = o.geometry.boundingBox;
@@ -1005,35 +1071,98 @@ export function createTankRig(
               for (let iz = 0; iz < 2; iz++) {
                 corner.set(ix ? b.max.x : b.min.x, iy ? b.max.y : b.min.y, iz ? b.max.z : b.min.z);
                 corner.applyMatrix4(relMat);
-                tmpBox.expandByPoint(corner);
+                gunBox.expandByPoint(corner);
               }
             }
           }
         }
       }
     });
-    const exactTipZ = !tmpBox.isEmpty() ? Math.max(2.0, tmpBox.max.z) : 3.5;
-    muzzleFlash.position.set(0, 0, exactTipZ + 0.02);
-    muzzleRing.position.set(0, 0, exactTipZ + 0.12);
-    muzzleAnchor.position.set(0, 0, exactTipZ + 0.16);
+    if (!gunBox.isEmpty()) {
+      const tipX = (gunBox.min.x + gunBox.max.x) * 0.5;
+      const tipY = (gunBox.min.y + gunBox.max.y) * 0.5;
+      const tipZ = gunBox.max.z;
+      muzzleFlash.position.set(tipX, tipY, tipZ + 0.04);
+      muzzleRing.position.set(tipX, tipY, tipZ + 0.14);
+      muzzleAnchor.position.set(tipX, tipY, tipZ + 0.18);
+    }
 
-    // Keep floating tag cleanly above Quaternius turret roof
-    const turretBox = new THREE.Box3().setFromObject(customTurretGroup);
-    const totalTopY = !turretBox.isEmpty() ? turretBox.max.y : 2.9;
-    labelSprite.position.y = Math.max(defaultLabelY, totalTopY + 1.05);
+    // Mount anti tank rockets as future missile spawn anchor (no missiles spawned yet)
+    if (rocketsNode && rocketsRigPos) {
+      avcRocketsGroup = wrapPart(rocketsNode, 'camo');
+      avcRocketsGroup.position.set(
+        rocketsRigPos.x - turretRigPos.x,
+        rocketsRigPos.y - turretRigPos.y,
+        rocketsRigPos.z - turretRigPos.z,
+      );
+      turretBody.add(avcRocketsGroup);
+      root.updateMatrixWorld(true);
+      const invTurretBody = new THREE.Matrix4().copy(turretBody.matrixWorld).invert();
+      const rBox = new THREE.Box3();
+      avcRocketsGroup.traverse((o) => {
+        if (o instanceof THREE.Mesh && o.geometry) {
+          o.geometry.computeBoundingBox();
+          if (o.geometry.boundingBox) {
+            const b = o.geometry.boundingBox;
+            const relMat = new THREE.Matrix4().multiplyMatrices(invTurretBody, o.matrixWorld);
+            const corner = new THREE.Vector3();
+            for (let ix = 0; ix < 2; ix++) {
+              for (let iy = 0; iy < 2; iy++) {
+                for (let iz = 0; iz < 2; iz++) {
+                  corner.set(ix ? b.max.x : b.min.x, iy ? b.max.y : b.min.y, iz ? b.max.z : b.min.z);
+                  corner.applyMatrix4(relMat);
+                  rBox.expandByPoint(corner);
+                }
+              }
+            }
+          }
+        }
+      });
+      if (!rBox.isEmpty()) {
+        missileAnchor.position.set(
+          (rBox.min.x + rBox.max.x) * 0.5,
+          (rBox.min.y + rBox.max.y) * 0.5,
+          rBox.max.z + 0.08,
+        );
+      }
+    }
+
+    // Raise floating health/name tag cleanly above turret & rocket pod
+    const topBox = new THREE.Box3().setFromObject(avcTurretGroup);
+    if (avcRocketsGroup) topBox.expandByObject(avcRocketsGroup);
+    if (!topBox.isEmpty()) {
+      const worldOffset = root.position.y;
+      labelSprite.position.y = Math.max(defaultLabelY, topBox.max.y - worldOffset + 0.95);
+    }
 
     for (const part of proceduralParts) {
       part.visible = false;
     }
-    applyCustomPalette(activeHullHex, activeCamoHex, activeTurretHex);
-    return true;
+    applyAvcPalette(activeHullHex, activeCamoHex, activeTurretHex);
+
+    return {
+      attached: true,
+      triangles: totalTris,
+      cannonPivot,
+      missingNodes,
+    };
+  };
+
+  const spinWheels = (angleDelta: number) => {
+    for (let w = 0; w < roadWheels.length; w++) {
+      roadWheels[w].rotation.x += angleDelta;
+    }
+    // AVC Mk1 wheels share the root Z-flip, so negative local X rolls forward along world +Z
+    for (let w = 0; w < avcWheels.length; w++) {
+      avcWheels[w].rotation.x -= angleDelta * 0.72;
+    }
   };
 
   const setShadowEnabled = (shouldCast: boolean) => {
     for (const m of proceduralShadowMeshes) {
       m.castShadow = shouldCast;
     }
-    for (const m of customShadowMeshes) {
+    for (const m of avcShadowMeshes) {
       m.castShadow = shouldCast;
     }
   };
@@ -1046,13 +1175,13 @@ export function createTankRig(
     camoMat.color.set(cHex);
     turretMat.color.set(tHex);
     gunBarrelMat.color.set(tHex);
-    if (customMaterials.length > 0) {
-      applyCustomPalette(hHex, cHex, tHex);
+    if (avcMaterials.length > 0) {
+      applyAvcPalette(hHex, cHex, tHex);
     }
   };
 
   const dispose = () => {
-    detachQuaterniusModel();
+    detachAvcModel();
     trackMap?.dispose();
     trackBumpClone?.dispose();
     tagTex.dispose();
@@ -1078,9 +1207,11 @@ export function createTankRig(
     muzzleFlash,
     muzzleRing,
     muzzleAnchor,
+    missileAnchor,
     roadWheels,
     labelSprite,
     updateTracks,
+    spinWheels,
     setBoostVisual,
     setMuzzleBlast,
     updateEnemyHud,
@@ -1088,8 +1219,8 @@ export function createTankRig(
     setAllyHighlight,
     setShieldActive,
     setPalette,
-    attachQuaterniusModel,
-    detachQuaterniusModel,
+    attachAvcModel,
+    detachAvcModel,
     setShadowEnabled,
     dispose,
   };

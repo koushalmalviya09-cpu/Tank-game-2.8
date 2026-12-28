@@ -15,16 +15,9 @@ export interface DesertAssetEntry {
 
 /**
  * Complete manifest of Desert Outpost visual assets located in public/assets/.
- * Total size: 20,262,270 bytes (~19.32 MB), well under the 40 MB budget.
+ * Total size: 19,425,542 bytes (~18.53 MB), well under the 40 MB budget.
  */
 export const DESERT_ASSET_MANIFEST: readonly DesertAssetEntry[] = [
-  // Main tank (Quaternius)
-  {
-    key: 'tankMain',
-    path: '/assets/tanks/quaternius_main.glb',
-    type: 'gltf',
-    sizeBytes: 836_728,
-  },
   // Desert props
   {
     key: 'barrel',
@@ -129,7 +122,6 @@ export const DESERT_TOTAL_BYTES = DESERT_ASSET_MANIFEST.reduce(
 );
 
 export interface DesertAssetBundle {
-  tankMain: GLTF | null;
   barrel: GLTF | null;
   roadBarrier: GLTF | null;
   utilityBox: GLTF | null;
@@ -245,7 +237,6 @@ export class DesertAssetLoader {
       const rmAo = getTex('rustyMetalAo');
 
       return {
-        tankMain: (map.get('tankMain') as GLTF | null) ?? null,
         barrel: (map.get('barrel') as GLTF | null) ?? null,
         roadBarrier: (map.get('roadBarrier') as GLTF | null) ?? null,
         utilityBox: (map.get('utilityBox') as GLTF | null) ?? null,

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DesertAssetLoader, type DesertAssetBundle } from '../assets/desertAssets';
+import { PlayerTankLoader } from '../assets/playerTankLoader';
 import { IronjawAudio } from './audio';
 import { createBattlefieldMap, type BattleMap } from './map';
 import type { IronjawMultiplayerClient } from './multiplayer';
@@ -362,6 +364,8 @@ export class IronjawEngine {
   private desertBundle: DesertAssetBundle | null = null;
   private desertEnvTarget: THREE.WebGLRenderTarget | null = null;
   private desertLoadGen = 0;
+  private playerTankLoader = new PlayerTankLoader();
+  private avcTankGltf: GLTF | null = null;
   private showFps = false;
   private fpsSmooth = 60;
   private fpsFrames = 0;
@@ -545,6 +549,7 @@ export class IronjawEngine {
     this.initPools();
     this.rebuildCratesForMap();
     this.spawnLobbyShowcase();
+    this.loadPlayerTankModel();
     this.loadDesertAssetsIfNeeded();
 
     if (!this.isSoftwareGl) {
@@ -554,6 +559,22 @@ export class IronjawEngine {
     this.bindEvents();
     this.lastTs = performance.now();
     this.loop();
+  }
+
+  private loadPlayerTankModel(): void {
+    this.playerTankLoader
+      .load()
+      .then((gltf) => {
+        if (this.disposed || !gltf) return;
+        this.avcTankGltf = gltf;
+        const cast = !this.isSoftwareGl && this.quality !== 'low';
+        for (const t of this.tanks.values()) {
+          t.rig.attachAvcModel(gltf, cast);
+        }
+      })
+      .catch(() => {
+        // Procedural tank fallback stays active
+      });
   }
 
   private loadDesertAssetsIfNeeded(): void {
@@ -591,19 +612,10 @@ export class IronjawEngine {
       }
     }
 
-    if (bundle.tankMain) {
-      const cast = !this.isSoftwareGl && this.quality !== 'low';
-      for (const t of this.tanks.values()) {
-        t.rig.attachQuaterniusModel(bundle.tankMain, cast);
-      }
-    }
   }
 
   private releaseDesertAssets(): void {
     this.desertLoadGen += 1;
-    for (const t of this.tanks.values()) {
-      t.rig.detachQuaterniusModel();
-    }
     this.scene.environment = this.envTex;
     if (this.desertEnvTarget) {
       this.desertEnvTarget.dispose();
@@ -945,8 +957,8 @@ export class IronjawEngine {
         trackBump: this.textures.trackBump,
       },
     );
-    if (this.mapId === 'desert' && this.desertBundle?.tankMain) {
-      rig.attachQuaterniusModel(this.desertBundle.tankMain, !this.isSoftwareGl && this.quality !== 'low');
+    if (this.avcTankGltf) {
+      rig.attachAvcModel(this.avcTankGltf, !this.isSoftwareGl && this.quality !== 'low');
     }
     rig.root.position.set(opts.x, 0, opts.z);
     rig.hull.rotation.y = opts.yaw;
@@ -2158,21 +2170,26 @@ export class IronjawEngine {
       const antennaTarget = -0.14 - Math.min(0.45, fwdSpd * 0.022) - t.boostVisual * 0.22 - t.fireKick * 1.6;
       t.antennaSway = THREE.MathUtils.damp(t.antennaSway, antennaTarget, 13, dt);
 
-      // Sync articulated 3D tank rig transforms
+      // Sync articulated 3D tank rig transforms (render-loop-only animation; zero collision/netcode impact)
+      const moveFactor = Math.min(1, speed / 12);
+      const bounceY =
+        moveFactor > 0.04
+          ? Math.sin(this.elapsed * (11 + moveFactor * 6) + t.hullYaw) * 0.032 * moveFactor +
+            (t.boostActive ? Math.sin(this.elapsed * 26) * 0.022 : 0)
+          : 0;
       t.rig.root.position.set(t.x, 0, t.z);
       t.rig.hull.rotation.y = t.hullYaw;
+      t.rig.hullBody.position.y = bounceY;
       t.rig.hullBody.rotation.x = t.hullPitch;
       t.rig.hullBody.rotation.z = t.hullRoll;
       t.rig.turret.rotation.y = t.turretYaw;
+      t.rig.turretBody.position.y = bounceY * 0.72;
       t.rig.turretBody.rotation.x = t.hullPitch * 0.45;
       t.rig.turretBody.rotation.z = t.hullRoll * 0.45;
       t.rig.antenna.rotation.x = t.antennaSway + Math.sin(this.elapsed * 9 + speed * 0.4) * 0.035;
       t.rig.gunPivot.rotation.x = -t.pitch;
       t.rig.barrelGroup.position.z = -t.recoilOffset;
-      const wheelSpin = fwdSpd * dt * 1.55;
-      for (let w = 0; w < t.rig.roadWheels.length; w++) {
-        t.rig.roadWheels[w].rotation.x += wheelSpin;
-      }
+      t.rig.spinWheels(fwdSpd * dt * 1.55);
       t.rig.updateTracks(fwdSpd * dt);
 
       // Floating HP bar & callsign sprite (blue for teammates, red for enemies) + own-tank chevron + spawn shield
@@ -2870,6 +2887,8 @@ export class IronjawEngine {
     this.crates = [];
 
     this.clearTanks();
+    this.avcTankGltf = null;
+    this.playerTankLoader.dispose();
     this.releaseDesertAssets();
     this.map.dispose();
     this.textures.dispose();
